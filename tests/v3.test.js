@@ -125,16 +125,10 @@ function memStorage() {
   return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
 }
 
-test('地図エンジン：キーがなければ OpenStreetMap', () => {
-  assert.deepEqual(resolveMapEngine({ engine: 'osm', key: '' }), { engine: 'osm', key: '', reason: '' });
-  assert.deepEqual(resolveMapEngine({}), { engine: 'osm', key: '', reason: '' });
-  assert.deepEqual(resolveMapEngine({ engine: 'google', key: '' }), { engine: 'osm', key: '', reason: 'no-key' });
-  assert.deepEqual(resolveMapEngine({ engine: 'google', key: '  ' }), { engine: 'osm', key: '', reason: 'no-key' });
-});
-
-test('地図エンジン：Google を選んでキーがあれば Google。キーがあっても OpenStreetMap を選べる', () => {
-  assert.deepEqual(resolveMapEngine({ engine: 'google', key: 'AIzaTest' }), { engine: 'google', key: 'AIzaTest', reason: '' });
-  assert.equal(resolveMapEngine({ engine: 'osm', key: 'AIzaTest' }).engine, 'osm');
+test('地図エンジン：いつも Google マップ（組みこみのキー）（v10）', () => {
+  assert.deepEqual(resolveMapEngine({ engine: 'osm', key: '' }), { engine: 'google', key: DEFAULT_GMAPS_KEY, reason: '' });
+  assert.deepEqual(resolveMapEngine({}), { engine: 'google', key: DEFAULT_GMAPS_KEY, reason: '' });
+  assert.deepEqual(resolveMapEngine({ engine: 'google', key: 'AIzaTest' }), { engine: 'google', key: DEFAULT_GMAPS_KEY, reason: '' });
   assert.equal(normalizeEngine('bing'), 'osm');
 });
 
@@ -145,18 +139,16 @@ test('地図エンジン：読みこめないときは OpenStreetMap に切り�
   assert.match(fb.message, /APIキー/);
 });
 
-test('APIキーと地図の選択は localStorage に保存する', () => {
+test('v10：以前この端末に保存した APIキーや OpenStreetMap の選択があっても、組みこみのキーで Google マップを使う', () => {
   const st = memStorage();
   assert.equal(getStoredMapsKey(st), '');
   assert.equal(getMapsKey(st), DEFAULT_GMAPS_KEY);
   assert.equal(getMapEnginePref(st), 'google');
   setMapsKey('  AIzaSyExampleExampleExampleExample1234 ', st);
-  setMapEnginePref('google', st);
-  assert.equal(getMapsKey(st), 'AIzaSyExampleExampleExampleExample1234');
-  assert.equal(getMapEnginePref(st), 'google');
-  setMapsKey('', st);
-  assert.equal(getStoredMapsKey(st), '');
+  setMapEnginePref('osm', st);
+  assert.equal(getStoredMapsKey(st), 'AIzaSyExampleExampleExampleExample1234');
   assert.equal(getMapsKey(st), DEFAULT_GMAPS_KEY);
+  assert.equal(getMapEnginePref(st), 'google');
   assert.equal(isLikelyMapsKey('AIzaSyExampleExampleExampleExample1234'), true);
   assert.equal(isLikelyMapsKey('hello'), false);
 });

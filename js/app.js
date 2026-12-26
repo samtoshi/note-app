@@ -16,8 +16,8 @@ import {
 import { externalLinkAttrs, extractUrls } from './links.js';
 import { parseEnex, stripMediaMarks, enexNoteType, resolveImportCategory } from './enex.js';
 import {
-  getMapsKey, setMapsKey, getMapEnginePref, setMapEnginePref, resolveMapEngine, fallbackEngine, loadGoogleMaps,
-  DARK_GOOGLE_STYLE, normalizeGooglePlaces, googleTextSearch, googleNearbySearch, googleReverseGeocode, isLikelyMapsKey,
+  resolveMapEngine, fallbackEngine, loadGoogleMaps,
+  DARK_GOOGLE_STYLE, normalizeGooglePlaces, googleTextSearch, googleNearbySearch, googleReverseGeocode,
 } from './gmaps.js';
 import { parseSharePayload, bookmarkInput, isValidUrl, imagesFromClipboard, hostOf } from './share.js';
 import { cloudConfigured, loadFirebase, watchAuth, signInGoogle, signOutCloud, CloudStore } from './cloud.js';
@@ -33,6 +33,7 @@ import {
   isSmartphoneDevice, PrivateViewGate, getStoredCredentialId, setStoredCredentialId, registerBiometric, PC_ONLY_MSG,
 } from './biometric.js';
 import { BackNav } from './back-nav.js';
+import { APP_VERSION } from './version.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -51,7 +52,13 @@ const privateGate = new PrivateViewGate({ isPhone: PHONE });
 /** プライベートを表示してよいか */
 function privateVisible() { return PHONE && privateGate.canShow && state.showPrivate; }
 /** 新しいノートの保存先：PC ではいつも通常（Googleドライブ）。プライベートはスマホでだけ見られるため */
-function defaultTierForDevice() { return PHONE ? state.settings.defaultTier : 'drive'; }
+function defaultTierForDevice() {
+  if (!PHONE) return 'drive';
+  // スマホでも、プライベート表示が OFF のときは通常（Googleドライブ）で作る。
+  // プライベートで作ると、保存して一覧にもどったときに見えなくなり「メモを作れない」ように見えるため
+  if (!privateVisible()) return 'drive';
+  return state.settings.defaultTier;
+}
 
 const state = {
   notes: [],
@@ -1061,7 +1068,7 @@ async function initMap() {
   if (state.map) return state.map;
   if (mapInitPromise) return mapInitPromise;
   mapInitPromise = (async () => {
-    const choice = resolveMapEngine({ engine: getMapEnginePref(), key: getMapsKey() });
+    const choice = resolveMapEngine();
     if (choice.engine === 'google') {
       try {
         const maps = await loadGoogleMaps(choice.key);
@@ -1847,14 +1854,6 @@ function showLock() {
 // ---------------- 設定 ----------------
 
 
-function mapEngineLabel() {
-  const pref = getMapEnginePref();
-  const key = getMapsKey();
-  if (pref === 'google' && key) return '設定：Googleマップ';
-  if (pref === 'google') return '設定：Googleマップ（APIキーがないので OpenStreetMap）';
-  return '設定：OpenStreetMap' + (key ? '（APIキーは保存ずみ）' : '');
-}
-
 function bindTierSegNamed(root, name) {
   const seg = $('[data-tierseg="' + name + '"]', root);
   if (!seg) return () => 'private';
@@ -1974,7 +1973,7 @@ function renderSettings() {
   const live = shownNotes().filter((n) => !n.deleted);
   const priv = live.filter((n) => n.tier === 'private').length;
   el.innerHTML = '<div class="settings-inner">'
-    + '<div class="panel"><h2>⚙️ 設定</h2><p class="small muted">ノート ' + live.length + '件（☁️ Googleドライブ ' + (live.length - priv) + '件' + (privOn ? ' ・ 🔒 プライベート ' + priv + '件' : '') + '）</p>'
+    + '<div class="panel"><h2>⚙️ 設定</h2><div class="kv app-version" id="st-version"><span>バージョン</span><b>' + esc(APP_VERSION) + '</b></div><p class="small muted">ノート ' + live.length + '件（☁️ Googleドライブ ' + (live.length - priv) + '件' + (privOn ? ' ・ 🔒 プライベート ' + priv + '件' : '') + '）</p>'
     + (PHONE
       ? '<div class="field"><label>プライベートの表示</label><label class="priv-toggle inline"><input type="checkbox" class="show-private"' + (privateVisible() ? ' checked' : '') + '><span class="box"></span><span>プライベート表示</span></label>'
         + '<span class="tier-note">ON にすると指紋認証を求めます。成功したときだけ、プライベートのノートとマップのピンを表示します。アプリを開いたとき・画面を離れたときはいつも OFF です。</span></div>'
@@ -2032,14 +2031,8 @@ function renderSettings() {
     + '<p class="small muted">Android では、ブックマークや本文の中のウェブのリンクを Firefox で開きます（Android の intent を使います）。Firefox が入っていないときは、いつも使っているブラウザで自動的に開きます。PC や iPhone では関係ありません。「Googleマップでナビ」は Google マップアプリで開けるよう、そのままにしています。</p>'
     + '<p class="small muted">いまの端末：' + (/Android/i.test(navigator.userAgent) ? 'Android' : 'Android 以外') + '</p></div>'
 
-    + '<div class="panel"><h2>🗺️ 地図</h2>'
-    + '<div class="field"><label>使う地図</label><div class="seg" id="st-engine">'
-    + '<button type="button" data-e="google" class="' + (getMapEnginePref() === 'google' ? 'active' : '') + '">Googleマップ</button>'
-    + '<button type="button" data-e="osm" class="' + (getMapEnginePref() === 'osm' ? 'active' : '') + '">OpenStreetMap（無料・キー不要）</button></div>'
-    + '<span class="tier-note">Googleマップは API キーを入れたときだけ使えます。キーがないときや読みこめないときは、OpenStreetMap（暗い地図）で表示します。</span></div>'
-    + '<div class="field"><label for="st-gmapskey">Google Maps APIキー（任意）</label><input class="input" id="st-gmapskey" type="password" autocomplete="off" placeholder="AIza..." value="' + esc(getMapsKey()) + '"></div>'
-    + '<div class="row"><button class="btn small primary" type="button" id="st-gmaps-save">地図の設定を保存</button><button class="btn small" type="button" id="st-gmaps-clear">APIキーを消す</button><span class="small muted" id="st-gmaps-state">' + esc(mapEngineLabel()) + '</span></div>'
-    + '<p class="small muted">APIキーはこの端末の中（localStorage）にだけ保存されます。キーの取り方は <a href="docs/SETUP.md" target="_blank" rel="noopener">docs/SETUP.md</a> を見てください。</p></div>'
+    + '<div class="panel"><h2>🗺️ 地図</h2><div class="kv"><span>地図</span><b id="st-map-status">Googleマップ</b></div>'
+    + '<p class="small muted">地図はいつも Googleマップで表示します。読みこめないとき（オフラインなど）だけ、一時的に OpenStreetMap の地図で表示します。</p></div>'
 
     + '<div class="panel"><h2>🐘 Evernote（.enex）取り込み</h2>'
     + '<p class="small muted">Evernote でノートブックを「エクスポート」して作った .enex ファイルを取りこめます。複数まとめてえらべます。タイトル・本文・タグ・作成日・画像・元の URL・位置情報（地図のピン）を引き継ぎます。</p>'
@@ -2065,7 +2058,7 @@ function renderSettings() {
     + '<p class="small muted">書き出したファイルにはノートの中身がそのまま入ります。大切に保管してください。</p>'
     + '<div class="row"><button class="btn small danger" type="button" id="st-wipe">この端末のノートをすべて消す</button></div></div>'
 
-    + '<div class="panel"><h2>ℹ️ このアプリについて</h2><p class="small muted">個人用ノートアプリ（PWA）。データはこの端末の IndexedDB に保存され、リポジトリには入りません。地図は OpenStreetMap / Leaflet を使っています。</p></div>'
+    + '<div class="panel"><h2>ℹ️ このアプリについて</h2><p class="small muted">個人用ノートアプリ（PWA）。データはこの端末の IndexedDB に保存され、リポジトリには入りません。地図は Googleマップを使っています。</p></div>'
     + '</div>';
 
   $$('.show-private', el).forEach((cb) => cb.addEventListener('change', () => setShowPrivate(cb.checked)));
@@ -2119,29 +2112,6 @@ function renderSettings() {
     await saveSettings();
     renderDetail(); renderList();
     toast(e.target.checked ? 'Android ではリンクを Firefox で開きます' : 'リンクはいつも使っているブラウザで開きます');
-  });
-  $$('#st-engine button', el).forEach((b) => b.onclick = async () => {
-    const e = b.dataset.e;
-    if (e === 'google' && !getMapsKey() && !$('#st-gmapskey', el).value.trim()) { toast('Googleマップを使うには、先に APIキーを入れてください'); return; }
-    setMapEnginePref(e);
-    renderSettings();
-    await reloadMapEngine();
-  });
-  $('#st-gmaps-save', el)?.addEventListener('click', async () => {
-    const k = $('#st-gmapskey', el).value.trim();
-    if (k && !isLikelyMapsKey(k)) { toast('APIキーの形を確認してください（AIza で始まります）'); return; }
-    setMapsKey(k);
-    if (k && getMapEnginePref() === 'osm' && !localStorage.getItem('note-app-map-engine')) setMapEnginePref('google');
-    if (!k && getMapEnginePref() === 'google') setMapEnginePref('osm');
-    renderSettings();
-    await reloadMapEngine();
-    toast(k ? '地図の設定を保存しました' : 'APIキーを消しました');
-  });
-  $('#st-gmaps-clear', el)?.addEventListener('click', async () => {
-    setMapsKey(''); setMapEnginePref('osm');
-    renderSettings();
-    await reloadMapEngine();
-    toast('APIキーを消して、OpenStreetMap にしました');
   });
   const enexTier = bindTierSegNamed(el, 'enex');
   $$('input[name="enex-catmode"]', el).forEach((r) => r.addEventListener('change', () => {

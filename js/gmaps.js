@@ -1,5 +1,6 @@
-// Google マップ（組みこみの API キー、または自分で入れた API キー）と地図エンジンの選択。
-// 自分で入れたキーはこの端末の localStorage にだけ保存する。組みこみのキーはこのアプリの URL だけで使えるよう制限されている。
+// Google マップ（組みこみの API キー）と地図エンジンの選択。
+// v10 から地図はいつも Google マップ（組みこみのキー）。設定画面では選ばない。読みこめないときだけ OpenStreetMap で表示する。
+// 組みこみのキーはこのアプリの URL だけで使えるよう制限されている。
 
 export const GMAPS_KEY_STORAGE = 'note-app-gmaps-key';
 export const MAP_ENGINE_STORAGE = 'note-app-map-engine';
@@ -26,28 +27,21 @@ export function isLikelyMapsKey(key) {
 function safeGet(storage, k) { try { return storage?.getItem(k) ?? ''; } catch { return ''; } }
 function safeSet(storage, k, v) { try { if (v) storage?.setItem(k, v); else storage?.removeItem(k); } catch { /* 保存できなくても動く */ } }
 
-/** この端末に保存した自分の API キー（なければ空文字） */
+/** 以前の版でこの端末に保存した API キー（v10 からは使わない。互換のため残す） */
 export function getStoredMapsKey(storage = globalThis.localStorage) { return String(safeGet(storage, GMAPS_KEY_STORAGE) || '').trim(); }
-/** 使う API キー。自分で入れたキーがあればそれ、なければ組みこみのキー */
-export function getMapsKey(storage = globalThis.localStorage) { return getStoredMapsKey(storage) || DEFAULT_GMAPS_KEY; }
+/** 使う API キー。いつも組みこみのキー（以前この端末に保存したキーや選択は使わない） */
+export function getMapsKey() { return DEFAULT_GMAPS_KEY; }
 export function setMapsKey(key, storage = globalThis.localStorage) { safeSet(storage, GMAPS_KEY_STORAGE, String(key || '').trim()); }
-/** 選んでいる地図。保存がなければ Google マップ（設定で OpenStreetMap にも変えられる） */
-export function getMapEnginePref(storage = globalThis.localStorage) {
-  const v = safeGet(storage, MAP_ENGINE_STORAGE);
-  return v === 'google' || v === 'osm' ? v : DEFAULT_MAP_ENGINE;
-}
+/** 使う地図。いつも Google マップ（以前の OpenStreetMap の選択は無視する） */
+export function getMapEnginePref() { return DEFAULT_MAP_ENGINE; }
 export function setMapEnginePref(engine, storage = globalThis.localStorage) { safeSet(storage, MAP_ENGINE_STORAGE, normalizeEngine(engine)); }
 
 /**
- * どの地図を使うか決める。
- * Google マップを選んでいてキーがあるときだけ Google。キーがなければ OpenStreetMap。
+ * どの地図を使うか決める。いつも Google マップ（組みこみのキー）。
+ * 引数は以前の版との互換のため受け取るだけで、使わない。
  */
-export function resolveMapEngine({ engine, key } = {}) {
-  const pref = normalizeEngine(engine);
-  const k = String(key || '').trim();
-  if (pref === 'google' && k) return { engine: 'google', key: k, reason: '' };
-  if (pref === 'google' && !k) return { engine: 'osm', key: '', reason: 'no-key' };
-  return { engine: 'osm', key: k, reason: '' };
+export function resolveMapEngine() {
+  return { engine: 'google', key: DEFAULT_GMAPS_KEY, reason: '' };
 }
 
 /** Google マップが読みこめなかったときの切り替え先 */

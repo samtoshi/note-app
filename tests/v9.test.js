@@ -6,7 +6,7 @@ import {
   PrivateViewGate, registerBiometric, verifyBiometric, getStoredCredentialId, b64urlDecode,
 } from '../js/biometric.js';
 
-const tick = () => new Promise((r) => setTimeout(r, 0));
+const tick = () => new Promise((r) => setTimeout(r, 120));
 
 // ---------------- 戻るボタン ----------------
 function fakeHistory() {
@@ -274,6 +274,6 @@ test('v9：privateVisible が自分自身を呼ばない（チェックが入ら
 
 test('v9：サービスワーカーは v9 で back-nav.js をキャッシュする', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const VERSION = 'v9'/);
+  assert.match(sw, /const VERSION = 'v10'/);
   assert.ok(sw.includes("'js/back-nav.js'"));
 });

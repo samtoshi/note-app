@@ -355,7 +355,7 @@ test('WebAuthn：登録は platform ＋ userVerification required、確認も us
 
 test('サービスワーカーは v9 で、新しいモジュールをキャッシュする', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const VERSION = 'v9'/);
+  assert.match(sw, /const VERSION = 'v10'/);
   assert.ok(sw.includes("'js/biometric.js'"));
   assert.ok(sw.includes("'js/blobs.js'"));
 });

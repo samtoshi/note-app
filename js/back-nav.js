@@ -24,7 +24,7 @@ export class BackNav {
    * @param {(id: string) => void} o.closeLayer 戻るボタンで層を閉じる
    * @param {(fn: Function) => void} [o.schedule] 同期をまとめる（既定：Promise のマイクロタスク）
    */
-  constructor({ history, readLayers, closeLayer, schedule }) {
+  constructor({ history, readLayers, closeLayer, schedule, shrinkDelayMs = 80, setTimer, clearTimer }) {
     this.history = history;
     this.readLayers = readLayers;
     this.closeLayer = closeLayer;
@@ -34,6 +34,18 @@ export class BackNav {
     this.closingFromBack = false;
     this.scheduled = false;
     this.started = false;
+    this.shrinkDelayMs = shrinkDelayMs;
+    this.setTimer = setTimer || ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimer = clearTimer || ((id) => clearTimeout(id));
+    this.deferredShrink = false;
+    this.shrinkingNow = false;
+    this.shrinkTimer = null;
+  }
+
+  cancelDeferredShrink() {
+    if (this.shrinkTimer != null) this.clearTimer(this.shrinkTimer);
+    this.shrinkTimer = null;
+    this.deferredShrink = false;
   }
 
   get depth() { return this.stack.length; }
@@ -67,6 +79,14 @@ export class BackNav {
     if (!this.started) return;
     if (this.ignorePops > 0) return; // 自分で戻している途中。終わったらもう一度同期する
     const want = this.readLayers();
+    if (this.deferredShrink) {
+      if (sameLayers(want, this.stack)) { this.cancelDeferredShrink(); return; }
+      const pp = commonPrefix(want, this.stack);
+      const stillShrunk = pp === want.length && want.length < this.stack.length;
+      if (stillShrunk) return; // まだ減ったまま。タイマーが履歴を戻す
+      // 待っている間に別の画面が開いた（例：作成メニュー → メモ）。history.go(-n) は使わない
+      this.cancelDeferredShrink();
+    }
     if (sameLayers(want, this.stack)) return;
     const p = commonPrefix(want, this.stack);
     if (p === this.stack.length) {
@@ -75,7 +95,15 @@ export class BackNav {
       return;
     }
     if (p === want.length) {
-      // 画面のボタンなどで層が閉じた：そのぶん履歴を戻す（来る popstate は無視）
+      // 画面のボタンなどで層が閉じた：すぐには履歴を戻さず、少し待つ。
+      // 作成メニュー（シート）を閉じてすぐメモ編集などを開くと、いったん層が 0 になってから増える。
+      // ここで history.go(-n) すると、あとから届く popstate より先に新しい画面を pushState してしまい、
+      // ブラウザによっては新しい画面の履歴が戻されて閉じてしまう。待つ間に開き直したら置きかえで済ませる。
+      if (this.shrinkDelayMs > 0 && !this.deferredShrink && !this.shrinkingNow) {
+        this.deferredShrink = true;
+        this.shrinkTimer = this.setTimer(() => { this.shrinkTimer = null; this.flushShrink(); }, this.shrinkDelayMs);
+        return;
+      }
       const n = this.stack.length - want.length;
       this.stack = want.slice();
       this.goBack(n);
@@ -93,6 +121,14 @@ export class BackNav {
     this.goBack(n);
   }
 
+  /** 待っても層が減ったままなら、そのぶん履歴を戻す */
+  flushShrink() {
+    if (!this.deferredShrink) return;
+    this.deferredShrink = false;
+    this.shrinkingNow = true;
+    try { this.sync(); } finally { this.shrinkingNow = false; }
+  }
+
   goBack(n) {
     if (n <= 0) return;
     this.ignorePops += 1; // history.go(-n) の popstate は 1 回だけ
@@ -101,6 +137,7 @@ export class BackNav {
 
   /** popstate。true を返したら、アプリ内の層を閉じた（アプリは離れない） */
   onPopState(ev) {
+    this.cancelDeferredShrink();
     if (this.ignorePops > 0) {
       this.ignorePops -= 1;
       // 戻している間に画面が変わっていたら合わせる

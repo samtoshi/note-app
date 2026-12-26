@@ -21,18 +21,14 @@ test('v8：組みこみの API キーがあり、保存がなければ Google �
   assert.deepEqual(choice, { engine: 'google', key: DEFAULT_GMAPS_KEY, reason: '' });
 });
 
-test('v8：自分で入れたキーが優先され、設定で OpenStreetMap を選べば OpenStreetMap のまま', () => {
+test('v8/v10：以前この端末に保存したキーや OpenStreetMap の選択は使わず、組みこみのキーで Google マップ', () => {
   const st = memStorage();
   setMapsKey('AIzaSyMyOwnKeyMyOwnKeyMyOwnKey12345', st);
-  assert.equal(getMapsKey(st), 'AIzaSyMyOwnKeyMyOwnKeyMyOwnKey12345');
-  setMapsKey('', st);
-  assert.equal(getStoredMapsKey(st), '');
+  assert.equal(getStoredMapsKey(st), 'AIzaSyMyOwnKeyMyOwnKeyMyOwnKey12345');
   assert.equal(getMapsKey(st), DEFAULT_GMAPS_KEY);
   setMapEnginePref('osm', st);
-  assert.equal(getMapEnginePref(st), 'osm');
-  assert.equal(resolveMapEngine({ engine: getMapEnginePref(st), key: getMapsKey(st) }).engine, 'osm');
-  setMapEnginePref('google', st);
   assert.equal(getMapEnginePref(st), 'google');
+  assert.equal(resolveMapEngine({ engine: getMapEnginePref(st), key: getMapsKey(st) }).engine, 'google');
 });
 
 const legacyResult = { name: '古い検索', formatted_address: '日本、東京都世田谷区', geometry: { location: { lat: () => 35.6, lng: () => 139.67 } }, place_id: 'old1', types: ['cafe'] };
@@ -97,7 +93,7 @@ test('v8：PlacesService も Place もだめなら reject（呼び出し側が O
   assert.match(app, /Places 検索に失敗。OpenStreetMap で探します/);
 });
 
-test('v8：サービスワーカーは v9', () => {
+test('v8：サービスワーカーは v10', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const VERSION = 'v9'/);
+  assert.match(sw, /const VERSION = 'v10'/);
 });

@@ -1,11 +1,11 @@
 // オフラインでも使えるようにするサービスワーカー ＋ スマホの共有ボタン（Web Share Target）の受け取り
-const VERSION = 'v9';
+const VERSION = 'v10';
 const SHELL_CACHE = 'note-shell-' + VERSION;
 const SDK_CACHE = 'note-sdk-' + VERSION;
 const SHELL = [
   './', 'index.html', 'css/style.css', 'manifest.webmanifest',
   'js/app.js', 'js/db.js', 'js/notes.js', 'js/crypto.js', 'js/vault.js', 'js/images.js', 'js/map.js', 'js/share.js',
-  'js/cloud.js', 'js/blobs.js', 'js/biometric.js', 'js/back-nav.js', 'js/gdrive.js', 'js/sync.js', 'js/voice.js', 'js/firebase-config.js', 'js/links.js', 'js/gmaps.js', 'js/enex.js',
+  'js/cloud.js', 'js/blobs.js', 'js/biometric.js', 'js/back-nav.js', 'js/gdrive.js', 'js/sync.js', 'js/voice.js', 'js/firebase-config.js', 'js/links.js', 'js/gmaps.js', 'js/enex.js', 'js/version.js',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];
 
