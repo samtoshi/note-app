@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { firefoxIntentUrl, externalLink, externalLinkAttrs, extractUrls, isAndroid } from '../js/links.js';
 import { pinDraftInput, withPinComment, filterPlacesByGenre, suggestPlaceName } from '../js/map.js';
 import { createNote, applyPrivateVisibility } from '../js/notes.js';
-import { resolveMapEngine, fallbackEngine, normalizeEngine, isLikelyMapsKey, googleMapsScriptUrl, setMapsKey, getMapsKey, setMapEnginePref, getMapEnginePref, DARK_GOOGLE_STYLE, normalizeGooglePlaces } from '../js/gmaps.js';
+import { resolveMapEngine, fallbackEngine, normalizeEngine, isLikelyMapsKey, googleMapsScriptUrl, setMapsKey, getMapsKey, setMapEnginePref, getMapEnginePref, getStoredMapsKey, DEFAULT_GMAPS_KEY, DARK_GOOGLE_STYLE, normalizeGooglePlaces } from '../js/gmaps.js';
 import { parseEnex, parseEnexDate, stripMediaMarks, enexNoteType, decodeEntities } from '../js/enex.js';
 
 const ANDROID = 'Mozilla/5.0 (Linux; Android 16; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Mobile Safari/537.36';
@@ -147,14 +147,16 @@ test('地図エンジン：読みこめないときは OpenStreetMap に切り�
 
 test('APIキーと地図の選択は localStorage に保存する', () => {
   const st = memStorage();
-  assert.equal(getMapsKey(st), '');
-  assert.equal(getMapEnginePref(st), 'osm');
+  assert.equal(getStoredMapsKey(st), '');
+  assert.equal(getMapsKey(st), DEFAULT_GMAPS_KEY);
+  assert.equal(getMapEnginePref(st), 'google');
   setMapsKey('  AIzaSyExampleExampleExampleExample1234 ', st);
   setMapEnginePref('google', st);
   assert.equal(getMapsKey(st), 'AIzaSyExampleExampleExampleExample1234');
   assert.equal(getMapEnginePref(st), 'google');
   setMapsKey('', st);
-  assert.equal(getMapsKey(st), '');
+  assert.equal(getStoredMapsKey(st), '');
+  assert.equal(getMapsKey(st), DEFAULT_GMAPS_KEY);
   assert.equal(isLikelyMapsKey('AIzaSyExampleExampleExampleExample1234'), true);
   assert.equal(isLikelyMapsKey('hello'), false);
 });

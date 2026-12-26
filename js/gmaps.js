@@ -1,7 +1,13 @@
-// Google マップ（任意の API キー）と地図エンジンの選択。キーはこの端末の localStorage にだけ保存する。
+// Google マップ（組みこみの API キー、または自分で入れた API キー）と地図エンジンの選択。
+// 自分で入れたキーはこの端末の localStorage にだけ保存する。組みこみのキーはこのアプリの URL だけで使えるよう制限されている。
 
 export const GMAPS_KEY_STORAGE = 'note-app-gmaps-key';
 export const MAP_ENGINE_STORAGE = 'note-app-map-engine';
+
+/** 組みこみの Google Maps API キー（note-app-957fb.web.app などの URL に制限ずみ）。どの端末でも最初から Google マップを使う */
+export const DEFAULT_GMAPS_KEY = 'AIzaSyCjQQsF8nfr7odmHocKhg4oaCodp-tak3o';
+/** 何も選んでいないときの地図 */
+export const DEFAULT_MAP_ENGINE = 'google';
 
 export const MAP_ENGINES = [
   { id: 'google', label: 'Googleマップ' },
@@ -20,9 +26,16 @@ export function isLikelyMapsKey(key) {
 function safeGet(storage, k) { try { return storage?.getItem(k) ?? ''; } catch { return ''; } }
 function safeSet(storage, k, v) { try { if (v) storage?.setItem(k, v); else storage?.removeItem(k); } catch { /* 保存できなくても動く */ } }
 
-export function getMapsKey(storage = globalThis.localStorage) { return String(safeGet(storage, GMAPS_KEY_STORAGE) || '').trim(); }
+/** この端末に保存した自分の API キー（なければ空文字） */
+export function getStoredMapsKey(storage = globalThis.localStorage) { return String(safeGet(storage, GMAPS_KEY_STORAGE) || '').trim(); }
+/** 使う API キー。自分で入れたキーがあればそれ、なければ組みこみのキー */
+export function getMapsKey(storage = globalThis.localStorage) { return getStoredMapsKey(storage) || DEFAULT_GMAPS_KEY; }
 export function setMapsKey(key, storage = globalThis.localStorage) { safeSet(storage, GMAPS_KEY_STORAGE, String(key || '').trim()); }
-export function getMapEnginePref(storage = globalThis.localStorage) { return normalizeEngine(safeGet(storage, MAP_ENGINE_STORAGE) || 'osm'); }
+/** 選んでいる地図。保存がなければ Google マップ（設定で OpenStreetMap にも変えられる） */
+export function getMapEnginePref(storage = globalThis.localStorage) {
+  const v = safeGet(storage, MAP_ENGINE_STORAGE);
+  return v === 'google' || v === 'osm' ? v : DEFAULT_MAP_ENGINE;
+}
 export function setMapEnginePref(engine, storage = globalThis.localStorage) { safeSet(storage, MAP_ENGINE_STORAGE, normalizeEngine(engine)); }
 
 /**
@@ -138,33 +151,91 @@ export function normalizeGooglePlaces(results, origin = null, guessGenre = () =>
   }).filter(Boolean);
 }
 
-/** Google Places のテキスト検索（Promise） */
-export function googleTextSearch(maps, map, query, location) {
+/** 新しい Places API（Place）の結果を、古い PlacesService の結果と同じ形にする */
+export function placeToLegacy(p) {
+  if (!p) return null;
+  const dn = p.displayName;
+  const name = typeof dn === 'string' ? dn : (dn?.text || p.name || '');
+  return {
+    name,
+    formatted_address: p.formattedAddress || p.formatted_address || '',
+    geometry: { location: p.location },
+    place_id: p.id || p.place_id || null,
+    types: p.types || [],
+  };
+}
+
+const PLACE_FIELDS = ['id', 'displayName', 'formattedAddress', 'location', 'types'];
+
+function legacyTextSearch(maps, map, query, location) {
   return new Promise((resolve, reject) => {
     if (!maps?.places?.PlacesService) { reject(new Error('Places が使えません')); return; }
-    const svc = new maps.places.PlacesService(map);
-    const req = { query, language: 'ja' };
-    if (location) { req.location = location; req.radius = 5000; }
-    svc.textSearch(req, (results, status) => {
-      const S = maps.places.PlacesServiceStatus;
-      if (status === S.OK || status === S.ZERO_RESULTS) resolve(results || []);
-      else reject(new Error('Places ' + status));
-    });
+    try {
+      const svc = new maps.places.PlacesService(map);
+      const req = { query, language: 'ja' };
+      if (location) { req.location = location; req.radius = 5000; }
+      svc.textSearch(req, (results, status) => {
+        const S = maps.places.PlacesServiceStatus || {};
+        if (status === (S.OK ?? 'OK') || status === (S.ZERO_RESULTS ?? 'ZERO_RESULTS')) resolve(results || []);
+        else reject(new Error('Places ' + status));
+      });
+    } catch (e) { reject(e); }
   });
 }
 
-/** Google Places の近くの検索（Promise） */
-export function googleNearbySearch(maps, map, location, kind = 'all') {
+function legacyNearbySearch(maps, map, location, type) {
   return new Promise((resolve, reject) => {
     if (!maps?.places?.PlacesService) { reject(new Error('Places が使えません')); return; }
-    const svc = new maps.places.PlacesService(map);
-    const type = kind === 'cafe' ? 'cafe' : kind === 'shop' ? 'store' : 'restaurant';
-    svc.nearbySearch({ location, radius: 700, type, language: 'ja' }, (results, status) => {
-      const S = maps.places.PlacesServiceStatus;
-      if (status === S.OK || status === S.ZERO_RESULTS) resolve(results || []);
-      else reject(new Error('Places ' + status));
-    });
+    try {
+      const svc = new maps.places.PlacesService(map);
+      svc.nearbySearch({ location, radius: 700, type, language: 'ja' }, (results, status) => {
+        const S = maps.places.PlacesServiceStatus || {};
+        if (status === (S.OK ?? 'OK') || status === (S.ZERO_RESULTS ?? 'ZERO_RESULTS')) resolve(results || []);
+        else reject(new Error('Places ' + status));
+      });
+    } catch (e) { reject(e); }
   });
+}
+
+async function newPlaceClass(maps) {
+  let Place = maps?.places?.Place;
+  if (typeof Place?.searchByText !== 'function' && typeof maps?.importLibrary === 'function') {
+    try { Place = (await maps.importLibrary('places'))?.Place; } catch { /* 読みこめなければ使えない */ }
+  }
+  return Place || null;
+}
+
+/**
+ * Google Places のテキスト検索（Promise）。
+ * 古い PlacesService が使えない・エラーのときは新しい Place.searchByText を試す。
+ * どちらもだめなら reject（呼び出し側が OpenStreetMap / Nominatim で探す）。
+ */
+export async function googleTextSearch(maps, map, query, location) {
+  let firstErr;
+  try { return await legacyTextSearch(maps, map, query, location); } catch (e) { firstErr = e; }
+  const Place = await newPlaceClass(maps);
+  if (typeof Place?.searchByText !== 'function') throw firstErr;
+  const req = { textQuery: String(query || ''), fields: PLACE_FIELDS, language: 'ja', region: 'jp' };
+  if (location) req.locationBias = { center: location, radius: 5000 };
+  const { places } = await Place.searchByText(req);
+  return (places || []).map(placeToLegacy).filter(Boolean);
+}
+
+/**
+ * Google Places の近くの検索（Promise）。
+ * 古い PlacesService が使えない・エラーのときは新しい Place.searchNearby を試す。
+ * どちらもだめなら reject（呼び出し側が OpenStreetMap / Overpass で探す）。
+ */
+export async function googleNearbySearch(maps, map, location, kind = 'all') {
+  const type = kind === 'cafe' ? 'cafe' : kind === 'shop' ? 'store' : 'restaurant';
+  let firstErr;
+  try { return await legacyNearbySearch(maps, map, location, type); } catch (e) { firstErr = e; }
+  const Place = await newPlaceClass(maps);
+  if (typeof Place?.searchNearby !== 'function') throw firstErr;
+  const req = { fields: PLACE_FIELDS, locationRestriction: { center: location, radius: 700 }, language: 'ja', region: 'jp', maxResultCount: 20 };
+  if (kind === 'shop') req.includedTypes = ['store']; else req.includedPrimaryTypes = [type];
+  const { places } = await Place.searchNearby(req);
+  return (places || []).map(placeToLegacy).filter(Boolean);
 }
 
 /** 逆ジオコーディング（住所と、あれば場所の名前） */

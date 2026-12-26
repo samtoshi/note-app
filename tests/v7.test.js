@@ -352,9 +352,9 @@ test('WebAuthn：登録は platform ＋ userVerification required、確認も us
   assert.equal(getStoredCredentialId(storage), '');
 });
 
-test('サービスワーカーは v7 で、新しいモジュールをキャッシュする', () => {
+test('サービスワーカーは v8 で、新しいモジュールをキャッシュする', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const VERSION = 'v7'/);
+  assert.match(sw, /const VERSION = 'v8'/);
   assert.ok(sw.includes("'js/biometric.js'"));
   assert.ok(sw.includes("'js/blobs.js'"));
 });
