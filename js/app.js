@@ -32,6 +32,7 @@ import { Dictation, isSpeechSupported, insertText } from './voice.js';
 import {
   isSmartphoneDevice, PrivateViewGate, getStoredCredentialId, setStoredCredentialId, registerBiometric, PC_ONLY_MSG,
 } from './biometric.js';
+import { BackNav } from './back-nav.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -48,7 +49,7 @@ const drive = new GoogleDrive();
 const PHONE = isSmartphoneDevice();
 const privateGate = new PrivateViewGate({ isPhone: PHONE });
 /** プライベートを表示してよいか */
-function privateVisible() { return PHONE && privateGate.canShow && privateVisible(); }
+function privateVisible() { return PHONE && privateGate.canShow && state.showPrivate; }
 /** 新しいノートの保存先：PC ではいつも通常（Googleドライブ）。プライベートはスマホでだけ見られるため */
 function defaultTierForDevice() { return PHONE ? state.settings.defaultTier : 'drive'; }
 
@@ -1005,7 +1006,7 @@ async function handleShared() {
   try { shares = await db.takeShares(); } catch (e) { console.warn(e); }
   const u = new URL(location.href);
   const hadParam = u.searchParams.has('shared');
-  if (hadParam) { u.searchParams.delete('shared'); history.replaceState(null, '', u.pathname + (u.search || '') + u.hash); }
+  if (hadParam) { u.searchParams.delete('shared'); history.replaceState(history.state, '', u.pathname + (u.search || '') + u.hash); }
   if (!shares.length) { if (hadParam) toast('共有されたデータが見つかりませんでした'); return; }
   const s = shares[shares.length - 1];
   const p = parseSharePayload(s);
@@ -1677,14 +1678,18 @@ async function setShowPrivate(on) {
     syncPrivateToggles(); // 認証が終わるまでは OFF のまま見せる
     const wasRegistered = !!getStoredCredentialId();
     if (!wasRegistered) toast('指紋認証を登録します。指紋センサーに触れてください');
-    const r = await privateGate.requestUnlock();
+    let r;
+    try {
+      r = await privateGate.requestUnlock();
+    } catch (e) {
+      r = { shown: false, message: '指紋認証に失敗しました' + (e?.name ? '（' + e.name + '）' : '') };
+    }
     if (!r.shown) {
       state.showPrivate = false;
       syncPrivateToggles();
-      if (r.message) toast(r.message);
+      toast(r.message || (r.reason === 'busy' ? '指紋認証の確認中です' : '指紋認証できませんでした（プライベートは表示しません）'));
       return;
     }
-    if (r.registered) toast('指紋認証を登録しました');
     if (!vault.unlocked) {
       if (vault.mode === 'device') {
         try { await vault.unlockDevice(); } catch (e) { toast(e.message); }
@@ -1698,9 +1703,14 @@ async function setShowPrivate(on) {
       }
     }
     state.showPrivate = true;
+    privateGate.unlocked = true;
     syncPrivateToggles();
+    $$('.show-private').forEach((cb) => { cb.checked = true; });
     renderAll();
+    syncPrivateToggles();
+    $$('.show-private').forEach((cb) => { cb.checked = privateVisible(); });
     sync?.schedule();
+    toast(r.registered ? '指紋認証を登録しました。プライベート表示を解除しました' : 'プライベート表示を解除しました');
     return;
   }
   state.showPrivate = false;
@@ -1714,6 +1724,8 @@ async function setShowPrivate(on) {
 
 /** 画面が隠れたらプライベート表示を OFF にもどす（もどってきたらまた指紋認証） */
 function relockPrivateView() {
+  // 指紋認証の画面が出ている間と、認証直後の猶予中は OFF にもどさない（Android の指紋ダイアログ対策）
+  if (privateGate.promptActive) { privateGate.onVisibility(true); return; }
   const was = privateGate.onVisibility(true);
   if (!state.showPrivate && !was) return;
   state.showPrivate = false;
@@ -2283,10 +2295,61 @@ async function initCloud() {
   window.addEventListener('online', () => sync.schedule(500));
 }
 
+
+// ---------------- Android の戻るボタン ----------------
+// 開いているシート・画像・ロック画面・ノート・検索結果・マップ／設定を、戻るボタンで 1 つずつ閉じる。
+// 何も開いていないノート一覧でだけ、戻るボタンでアプリを離れる。
+
+function readOpenLayers() {
+  const layers = [];
+  if (state.view === 'map' || state.view === 'settings') layers.push('view:' + state.view);
+  const main = $('.main');
+  if (state.view === 'notes' && state.draft && main?.classList.contains('show-detail')) layers.push('detail');
+  const results = $('#results');
+  if (state.view === 'map' && results && !results.classList.contains('hidden')) layers.push('results');
+  if ($('#sheet')) layers.push('sheet');
+  if ($('.lightbox')) layers.push('lightbox');
+  if ($('.lockscreen')) layers.push('lock');
+  return layers;
+}
+
+function closeLayerFromBack(id) {
+  if (id === 'lock') {
+    const el = $('.lockscreen');
+    if (el) { state.showPrivate = false; privateGate.lock(); el.remove(); syncPrivateToggles(); renderAll(); }
+    return;
+  }
+  if (id === 'lightbox') { $$('.lightbox').forEach((x) => x.remove()); return; }
+  if (id === 'sheet') { closeSheet(); return; }
+  if (id === 'results') { hideResults(); return; }
+  if (id === 'detail') {
+    // 編集中の内容は保存してから一覧へ（← ボタンと同じ）
+    flushSave();
+    closeDetail();
+    renderSidebar();
+    return;
+  }
+  if (id === 'view:map' || id === 'view:settings') { setView('notes'); }
+}
+
+const backNav = new BackNav({
+  history,
+  readLayers: readOpenLayers,
+  closeLayer: closeLayerFromBack,
+});
+
+function setupBackNav() {
+  backNav.start();
+  window.addEventListener('popstate', (e) => { backNav.onPopState(e); });
+  const mo = new MutationObserver(() => backNav.requestSync());
+  mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+}
+
 // ---------------- 起動 ----------------
 
 async function boot() {
   renderShell();
+  setupBackNav();
   try {
     await db.open();
     await loadSettings();
@@ -2321,8 +2384,8 @@ async function boot() {
   }
   await handleShared();
   const params = new URLSearchParams(location.search);
-  if (params.get('new') === 'memo') { history.replaceState(null, '', location.pathname); await newNote('memo'); }
-  if (params.get('action') === 'receipt') { history.replaceState(null, '', location.pathname); startReceipt(); }
+  if (params.get('new') === 'memo') { history.replaceState(history.state, '', location.pathname); await newNote('memo'); }
+  if (params.get('action') === 'receipt') { history.replaceState(history.state, '', location.pathname); startReceipt(); }
   initCloud();
 }
 

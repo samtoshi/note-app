@@ -90,13 +90,17 @@ function rpId(win) {
   return h && h !== '' ? h : undefined;
 }
 
-function errMessage(e, action) {
+export function errMessage(e, action) {
   const name = e?.name || '';
-  if (name === 'NotAllowedError' || name === 'AbortError') return action === 'register' ? '指紋認証の登録をキャンセルしました' : '指紋認証をキャンセルしました（プライベートは表示しません）';
+  if (name === 'NotAllowedError' || name === 'AbortError') {
+    return action === 'register'
+      ? '指紋認証の登録をキャンセルしました'
+      : '指紋認証をキャンセルしました（プライベートは表示しません）。登録が無効になっている場合は、設定の「指紋認証を再登録」からやり直してください';
+  }
   if (name === 'NotSupportedError') return UNSUPPORTED_MSG;
-  if (name === 'SecurityError') return 'このページでは指紋認証を使えません（https で開いてください）';
-  if (name === 'InvalidStateError') return 'この端末にはすでに登録があります。もう一度お試しください';
-  return '指紋認証に失敗しました' + (e?.message ? '：' + e.message : '');
+  if (name === 'SecurityError') return 'このページでは指紋認証を使えません（SecurityError：https で開いているか確認してください）';
+  if (name === 'InvalidStateError') return 'この端末にはすでに登録があります（InvalidStateError）。設定の「指紋認証を再登録」からやり直してください';
+  return '指紋認証に失敗しました' + (name ? '（' + name + '）' : '') + (e?.message ? '：' + e.message : '');
 }
 
 /** 指紋認証を登録する（端末の指紋センサーに触れてもらう）。成功したら credentialId を返す */
@@ -135,7 +139,7 @@ export async function verifyBiometric({ win = globalThis, storage } = {}) {
   try {
     const pk = {
       challenge: randomChallenge(),
-      allowCredentials: [{ type: 'public-key', id: b64urlDecode(cid), transports: ['internal'] }],
+      allowCredentials: [{ type: 'public-key', id: b64urlDecode(cid) }],
       userVerification: 'required',
       timeout: 60000,
     };
@@ -166,6 +170,17 @@ export class PrivateViewGate {
     this.unlocked = false;
     this.busy = false;
     this.hiddenDuringBusy = false;
+    // Android では指紋認証の画面（BiometricPrompt）が出ている間、ページが hidden になったり
+    // pagehide が起きたりする。その間と、認証が終わった直後の少しの間は自動ロックしない
+    this.biometricInFlight = false;
+    this.graceUntil = 0;
+    this.graceMs = 1000;
+    this.now = () => Date.now();
+  }
+
+  /** 指紋認証の画面が出ている最中か、終わった直後の猶予中か */
+  get promptActive() {
+    return this.busy || this.biometricInFlight || this.now() < this.graceUntil;
   }
 
   get canShow() { return this.isPhone && this.unlocked; }
@@ -175,6 +190,7 @@ export class PrivateViewGate {
     if (!this.isPhone) { this.unlocked = false; return { shown: false, reason: 'pc', message: PC_ONLY_MSG }; }
     if (this.busy) return { shown: false, reason: 'busy', message: '' };
     this.busy = true;
+    this.biometricInFlight = true;
     this.hiddenDuringBusy = false;
     let registered = false;
     try {
@@ -187,23 +203,35 @@ export class PrivateViewGate {
         if (!r?.ok && r?.notRegistered) { r = await this.bio.register(); registered = !!r?.ok; }
       }
       if (!r?.ok) { this.unlocked = false; return { shown: false, message: r?.message || '指紋認証に失敗しました（プライベートは表示しません）' }; }
-      if (this.hiddenDuringBusy) { this.unlocked = false; return { shown: false, message: '' }; }
+      // 認証の画面が出ている間に hidden になっても、指紋認証そのものが成功していれば解除する
+      // （Android の指紋ダイアログはページを hidden にするため、ここで取り消すとチェックが入らない）
       this.unlocked = true;
-      return { shown: true, registered };
+      this.graceUntil = this.now() + this.graceMs;
+      return { shown: true, registered, hiddenDuringBusy: this.hiddenDuringBusy };
     } catch (e) {
       this.unlocked = false;
       return { shown: false, message: errMessage(e, 'verify') };
     } finally {
       this.busy = false;
+      this.biometricInFlight = false;
+      if (this.unlocked) this.graceUntil = Math.max(this.graceUntil, this.now() + this.graceMs);
     }
   }
 
-  lock() { this.unlocked = false; }
+  lock() { this.unlocked = false; this.graceUntil = 0; }
 
   /** visibilitychange など。hidden なら再ロックし、true（ロックした）を返す */
   onVisibility(hidden) {
     if (!hidden) return false;
-    if (this.busy) { this.hiddenDuringBusy = true; }
+    if (this.busy || this.biometricInFlight) {
+      // 指紋認証の画面による hidden。認証は取り消さない
+      this.hiddenDuringBusy = true;
+      return false;
+    }
+    if (this.now() < this.graceUntil) {
+      // 認証が終わった直後に、ダイアログが閉じるときの hidden が遅れて届くことがある
+      return false;
+    }
     const was = this.unlocked;
     this.unlocked = false;
     return was;

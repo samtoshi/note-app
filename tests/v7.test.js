@@ -285,6 +285,7 @@ test('プライベート表示：画面が隠れたら（visibilitychange hidden
   const g = new PrivateViewGate({ isPhone: true, bio: fakeBio() });
   await g.requestUnlock();
   assert.equal(g.canShow, true);
+  g.graceUntil = 0; // 認証直後の猶予（v9）を過ぎたあと
   g.onVisibility(false);
   assert.equal(g.canShow, true, '表示されただけでは変えない');
   assert.equal(g.onVisibility(true), true);
@@ -294,13 +295,13 @@ test('プライベート表示：画面が隠れたら（visibilitychange hidden
   assert.equal(g.canShow, false);
 });
 
-test('プライベート表示：認証中に画面が隠れたら成功しても OFF', async () => {
+test('プライベート表示：認証中に画面が隠れても（Android の指紋ダイアログ）、成功したら ON（v9 で変更）', async () => {
   let gate;
   const bio = { isRegistered: () => true, register: async () => ({ ok: true }), verify: async () => { gate.onVisibility(true); return { ok: true }; } };
   gate = new PrivateViewGate({ isPhone: true, bio });
   const r = await gate.requestUnlock();
-  assert.equal(r.shown, false);
-  assert.equal(gate.canShow, false);
+  assert.equal(r.shown, true);
+  assert.equal(gate.canShow, true);
 });
 
 // ---------------- WebAuthn の呼び出し内容 ----------------
@@ -352,9 +353,9 @@ test('WebAuthn：登録は platform ＋ userVerification required、確認も us
   assert.equal(getStoredCredentialId(storage), '');
 });
 
-test('サービスワーカーは v8 で、新しいモジュールをキャッシュする', () => {
+test('サービスワーカーは v9 で、新しいモジュールをキャッシュする', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const VERSION = 'v8'/);
+  assert.match(sw, /const VERSION = 'v9'/);
   assert.ok(sw.includes("'js/biometric.js'"));
   assert.ok(sw.includes("'js/blobs.js'"));
 });

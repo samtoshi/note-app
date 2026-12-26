@@ -97,7 +97,7 @@ test('v8：PlacesService も Place もだめなら reject（呼び出し側が O
   assert.match(app, /Places 検索に失敗。OpenStreetMap で探します/);
 });
 
-test('v8：サービスワーカーは v8', () => {
+test('v8：サービスワーカーは v9', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const VERSION = 'v8'/);
+  assert.match(sw, /const VERSION = 'v9'/);
 });
