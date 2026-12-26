@@ -3,6 +3,7 @@ import { NoteDB } from './db.js';
 import {
   NOTE_TYPES, TIERS, DEFAULT_SETTINGS, createNote, updateNote, softDelete, filterNotes, sortNotes, allTags,
   displayTitle, parseTags, typeInfo, applyPrivateVisibility, tierInfo, formatYen, formatDate, newId, countBy,
+  normalizeCategory, getCustomCategories, addCustomCategory, categoryList, selectableCategories, privateOnlyCategories, UNCATEGORIZED,
 } from './notes.js';
 import { Vault } from './vault.js';
 import { isProtectedBackup } from './crypto.js';
@@ -13,14 +14,15 @@ import {
   haversine, isValidCoord, roundCoord, slugGenre, guessGenre, pinDraftInput, withPinComment, suggestPlaceName,
 } from './map.js';
 import { externalLinkAttrs, extractUrls } from './links.js';
-import { parseEnex, stripMediaMarks, enexNoteType } from './enex.js';
+import { parseEnex, stripMediaMarks, enexNoteType, resolveImportCategory } from './enex.js';
 import {
   getMapsKey, setMapsKey, getMapEnginePref, setMapEnginePref, resolveMapEngine, fallbackEngine, loadGoogleMaps,
   DARK_GOOGLE_STYLE, normalizeGooglePlaces, googleTextSearch, googleNearbySearch, googleReverseGeocode, isLikelyMapsKey,
 } from './gmaps.js';
 import { parseSharePayload, bookmarkInput, isValidUrl, imagesFromClipboard, hostOf } from './share.js';
 import { cloudConfigured, loadFirebase, watchAuth, signInGoogle, signOutCloud, CloudStore } from './cloud.js';
-import { GoogleDrive, driveConfigured } from './gdrive.js';
+import { GoogleDrive, driveConfigured, getDriveFolderNames, setDriveFolderNames, driveFolderPath } from './gdrive.js';
+import { categoryFromFilename } from './enex.js';
 import {
   getFirebaseConfig, setFirebaseConfig, parseFirebaseConfigText, isFirebaseConfigured,
   getDriveClientId, setDriveClientId, isDriveConfigured,
@@ -51,6 +53,7 @@ const state = {
   tier: 'all',
   genre: 'all',
   tag: '',
+  category: 'all',
   trash: false,
   user: null,
   cloud: null,
@@ -112,7 +115,7 @@ function shownNotes() {
 
 function visibleNotes() {
   return sortNotes(filterNotes(shownNotes(), {
-    query: state.query, type: state.type, tier: state.tier, genre: state.genre, tag: state.tag, onlyDeleted: state.trash,
+    query: state.query, type: state.type, tier: state.tier, genre: state.genre, tag: state.tag, category: state.category, onlyDeleted: state.trash,
   }));
 }
 
@@ -308,6 +311,7 @@ function renderShell() {
       <aside class="sidebar" id="sidebar"></aside>
       <section class="listpane">
         <div class="filters" id="filters"></div>
+        <div class="catbar" id="catbar" aria-label="カテゴリーでしぼりこみ"></div>
         <div class="listhead"><span id="list-title">すべてのノート</span><span id="list-count"></span></div>
         <div class="notelist" id="notelist"></div>
       </section>
@@ -402,7 +406,7 @@ function bindShell() {
 
 function renderAll() {
   syncPrivateToggles();
-  renderSidebar(); renderFilters(); renderList(); renderDetail(); renderModeChip();
+  renderSidebar(); renderFilters(); renderCategoryBar(); renderList(); renderDetail(); renderModeChip();
   if (state.view === 'settings') renderSettings();
   if (state.view === 'map') { renderGenreBar(); drawSavedPins(); }
 }
@@ -484,7 +488,7 @@ function renderSidebar() {
   $$('[data-tag]', el).forEach((b) => b.onclick = () => { state.trash = false; state.tag = state.tag === b.dataset.tag ? '' : b.dataset.tag; setView('notes'); renderAll(); });
   $$('[data-filter]', el).forEach((b) => b.onclick = () => {
     if (b.dataset.filter === 'trash') { state.trash = true; }
-    else { state.trash = false; state.type = 'all'; state.tier = 'all'; state.genre = 'all'; state.tag = ''; }
+    else { state.trash = false; state.type = 'all'; state.tier = 'all'; state.genre = 'all'; state.tag = ''; state.category = 'all'; }
     setView('notes'); renderAll();
   });
 }
@@ -503,9 +507,76 @@ function renderFilters() {
   ].join('');
   $$('[data-type]', el).forEach((b) => b.onclick = () => { state.type = state.type === b.dataset.type ? 'all' : b.dataset.type; renderSidebar(); renderFilters(); renderList(); });
   $$('[data-tier]', el).forEach((b) => b.onclick = () => { state.tier = state.tier === b.dataset.tier ? 'all' : b.dataset.tier; renderSidebar(); renderFilters(); renderList(); });
-  $('[data-f="reset"]', el).onclick = () => { state.type = 'all'; state.tier = 'all'; state.tag = ''; state.genre = 'all'; renderSidebar(); renderFilters(); renderList(); };
+  $('[data-f="reset"]', el).onclick = () => { state.type = 'all'; state.tier = 'all'; state.tag = ''; state.genre = 'all'; state.category = 'all'; renderSidebar(); renderFilters(); renderCategoryBar(); renderList(); };
   const tg = $('[data-f="tag"]', el); if (tg) tg.onclick = () => { state.tag = ''; renderSidebar(); renderFilters(); renderList(); };
   const gg = $('[data-f="genre"]', el); if (gg) gg.onclick = () => { state.genre = 'all'; renderSidebar(); renderFilters(); renderList(); };
+}
+
+function categoryBadge(n) {
+  const c = normalizeCategory(n.category);
+  return c ? '<span class="badge category" data-cat="' + esc(c) + '">🗂️ ' + esc(c) + '</span>' : '';
+}
+
+function renderCategoryBar() {
+  const el = $('#catbar');
+  if (!el) return;
+  const base = filterNotes(shownNotes(), {
+    query: state.query, type: state.type, tier: state.tier, genre: state.genre, tag: state.tag, onlyDeleted: state.trash,
+  });
+  const privOn = state.showPrivate && vault.unlocked;
+  const { categories, uncategorized } = categoryList(base, getCustomCategories(), undefined, privOn ? [] : privateOnlyCategories(state.notes));
+  const chip = (label, value, count) => '<button type="button" class="chip catchip' + (state.category === value ? ' active' : '') + '" data-cat="' + esc(value) + '">' + label + (count != null ? ' <span class="n">' + count + '</span>' : '') + '</button>';
+  el.innerHTML = '<span class="catbar-label">🗂️</span>'
+    + chip('すべて', 'all', base.length)
+    + categories.map((c) => chip(esc(c.name), c.name, c.count)).join('')
+    + chip('未分類', UNCATEGORIZED, uncategorized)
+    + '<button type="button" class="chip catchip add" data-cat="__add">＋ カテゴリー</button>';
+  $$('[data-cat]', el).forEach((b) => b.onclick = () => {
+    const v = b.dataset.cat;
+    if (v === '__add') {
+      const name = normalizeCategory(prompt('追加するカテゴリー名（例：趣味、家族）'));
+      if (!name) return;
+      addCustomCategory(name);
+      state.category = name;
+    } else {
+      state.category = state.category === v ? 'all' : v;
+    }
+    renderCategoryBar(); renderList();
+  });
+}
+
+/** エディタ・ダイアログのカテゴリー選択（＋ 新規カテゴリー） */
+function categorySelectHtml(current, id = 'f-category') {
+  const cur = normalizeCategory(current);
+  const opts = selectableCategories(state.notes, state.showPrivate && vault.unlocked, getCustomCategories());
+  if (cur && !opts.includes(cur)) opts.push(cur);
+  return '<div class="cat-select"><select class="input" id="' + id + '" data-catsel aria-label="カテゴリー">'
+    + '<option value=""' + (!cur ? ' selected' : '') + '>未分類</option>'
+    + opts.map((c) => '<option value="' + esc(c) + '"' + (c === cur ? ' selected' : '') + '>' + esc(c) + '</option>').join('')
+    + '<option value="__new">＋ 新規カテゴリー…</option></select></div>';
+}
+
+/** 選択が変わったら onChange(category)。新規作成なら名前を聞いて追加する */
+function bindCategorySelect(root, id, onChange) {
+  const sel = (typeof id === 'string' && id.startsWith('#')) ? $(id, root) : $('#' + id, root);
+  if (!sel) return;
+  let prev = sel.value;
+  sel.onchange = () => {
+    if (sel.value === '__new') {
+      const name = normalizeCategory(prompt('新しいカテゴリー名'));
+      if (!name) { sel.value = prev; return; }
+      addCustomCategory(name);
+      if (![...sel.options].some((o) => o.value === name)) {
+        const o = document.createElement('option');
+        o.value = name; o.textContent = name;
+        sel.insertBefore(o, sel.querySelector('option[value="__new"]'));
+      }
+      sel.value = name;
+    }
+    prev = sel.value;
+    onChange(normalizeCategory(sel.value));
+    renderCategoryBar();
+  };
 }
 
 function snippetOf(n) {
@@ -540,6 +611,7 @@ async function renderList() {
       + '<div class="meta"><span>' + esc(formatDate(n.updatedAt)) + '</span>'
       + '<span class="badge type">' + (g ? g.emoji : t.emoji) + ' ' + esc(g ? g.label : t.label) + '</span>'
       + tierBadge(n.tier)
+      + categoryBadge(n)
       + (n.tags || []).slice(0, 3).map((x) => '<span class="tag">#' + esc(x) + '</span>').join('')
       + (n.url && isValidUrl(n.url) ? '<a class="card-link" ' + webLinkAttrs(n.url) + ' title="' + esc(n.url) + '">🔗 ' + esc(hostOf(n.url) || 'リンク') + '</a>' : '')
       + '</div></div>'
@@ -612,6 +684,7 @@ async function renderDetail() {
       <div class="body-links" id="body-links"></div>
       <div class="voice-status hidden" id="voice-status" aria-live="polite"><span class="rec-dot"></span><span class="voice-label">聞いています…</span><span class="voice-interim" id="voice-interim"></span><button type="button" class="btn small" id="voice-stop">停止</button></div>
       <div class="attachments" id="attachments"></div>
+      <div class="field cat-field"><label for="f-category">カテゴリー</label>${categorySelectHtml(d.category)}</div>
       <div class="field"><label>タグ（カンマや空白で区切る）</label><input id="f-tags" value="${esc((d.tags || []).join(', '))}" placeholder="例：仕事, アイデア"></div>
       <div class="tools">
         <label class="btn small">🖼️ 画像を追加<input type="file" accept="image/*" multiple hidden id="img-input"></label>
@@ -628,6 +701,7 @@ async function renderDetail() {
   bind('#f-title', 'input', (e) => { d.title = e.target.value; scheduleSave(); });
   bind('#f-body', 'input', (e) => { d.body = e.target.value; autosize(e.target); scheduleSave(); renderBodyLinks(); });
   bind('#f-tags', 'input', (e) => { d.tags = e.target.value; scheduleSave(); });
+  bindCategorySelect(el, 'f-category', (c) => { d.category = c; persistDraft(true).then(() => { renderList(); renderSidebar(); }); });
   bind('#f-url', 'input', (e) => { d.url = e.target.value.trim(); scheduleSave(); });
   bind('#f-place-name', 'input', (e) => { d.place = { ...(d.place || {}), name: e.target.value }; scheduleSave(); });
   bind('#f-place-address', 'input', (e) => { d.place = { ...(d.place || {}), address: e.target.value }; scheduleSave(); });
@@ -814,9 +888,12 @@ function startReceipt() {
     <div class="field"><label>店名・支払先</label><input id="rc-vendor" placeholder="例：コンビニ"></div>
     <div class="field"><label>メモ</label><input id="rc-memo" placeholder="例：会議のお茶"></div>
     <div class="field"><label>タグ</label><input id="rc-tags" placeholder="例：経費, 交通費"></div>
+    <div class="field"><label for="rc-category">カテゴリー</label>${categorySelectHtml('', 'rc-category')}</div>
     <div class="field"><label>保存先</label>${tierSegHtml(def)}<span class="tier-note">経費として共有するなら ☁️ Googleドライブ、個人用なら 🔒 プライベート</span></div>
     <div class="actions"><button class="btn" type="button" id="rc-cancel">キャンセル</button><button class="btn primary" type="button" id="rc-save">保存</button></div>`);
   const getTier = bindTierSeg(sh);
+  let rcCategory = '';
+  bindCategorySelect(sh, 'rc-category', (c) => { rcCategory = c; });
   const files = [];
   const previews = [];
   const onFiles = async (fl) => {
@@ -837,7 +914,7 @@ function startReceipt() {
     const memo = $('#rc-memo', sh).value;
     const tier = getTier();
     if (!files.length && !vendor && !amount) { toast('レシートの写真か、店名・金額を入れてください'); return; }
-    const note = createNote({ type: 'receipt', title: vendor ? vendor + (amount ? ' ' + formatYen(Number(amount)) : '') : '', body: memo, tags: $('#rc-tags', sh).value, tier, receipt: { date, vendor, amount } }, state.settings);
+    const note = createNote({ type: 'receipt', category: rcCategory, title: vendor ? vendor + (amount ? ' ' + formatYen(Number(amount)) : '') : '', body: memo, tags: $('#rc-tags', sh).value, tier, receipt: { date, vendor, amount } }, state.settings);
     for (const c of files) {
       const id = newId('a');
       await db.putAttachment({ id, noteId: note.id, blob: c.blob, mime: c.mime, name: c.name });
@@ -862,10 +939,13 @@ function showBookmarkDialog(prefill = {}) {
     <div class="field"><label>タイトル</label><input id="bm-title" value="${esc(prefill.title || '')}"></div>
     <div class="field"><label>メモ</label><textarea id="bm-body" rows="3">${esc(prefill.body || '')}</textarea></div>
     <div class="field"><label>タグ</label><input id="bm-tags"></div>
+    <div class="field"><label for="bm-category">カテゴリー</label>${categorySelectHtml(prefill.category || '', 'bm-category')}</div>
     <div class="attachments" id="bm-preview"></div>
     <div class="field"><label>保存先</label>${tierSegHtml(def)}</div>
     <div class="actions"><button class="btn" type="button" id="bm-cancel">キャンセル</button><button class="btn primary" type="button" id="bm-save">保存</button></div>`);
   const getTier = bindTierSeg(sh);
+  let bmCategory = normalizeCategory(prefill.category || '');
+  bindCategorySelect(sh, 'bm-category', (c) => { bmCategory = c; });
   const imgs = [...(prefill.images || [])];
   const drawImgs = () => { $('#bm-preview', sh).innerHTML = imgs.map((c) => '<div class="att"><img src="' + c.url + '" alt=""><div class="sz">' + esc(formatBytes(c.blob.size)) + '</div></div>').join(''); };
   drawImgs();
@@ -877,6 +957,7 @@ function showBookmarkDialog(prefill = {}) {
     let url = $('#bm-url', sh).value.trim();
     if (!url && !imgs.length) { toast('URL を入れてください'); return; }
     const input = bookmarkInput(url, { title: $('#bm-title', sh).value.trim(), body: $('#bm-body', sh).value, tags: $('#bm-tags', sh).value, tier: getTier() });
+    input.category = bmCategory;
     if (url && !isValidUrl(input.url)) { toast('URL の形式を確認してください'); return; }
     if (!url) { input.url = ''; input.title = input.title || 'スクリーンショット'; }
     const note = createNote(input, state.settings);
@@ -1465,7 +1546,7 @@ function showPinSheet(r) {
     + '<details class="pin-more"><summary>住所・写真・タグ</summary>'
     + '<div class="field"><label for="pl-address">住所</label><input id="pl-address" value="' + esc(r.address || '') + '"></div>'
     + '<div class="field"><label>写真</label><div class="row"><label class="btn small">📷 撮影<input type="file" accept="image/*" capture="environment" hidden id="pl-cam"></label><label class="btn small">🖼️ 画像をえらぶ<input type="file" accept="image/*" multiple hidden id="pl-file"></label></div><div class="attachments" id="pl-preview"></div></div>'
-    + '<div class="field"><label for="pl-tags">タグ</label><input id="pl-tags"></div>'
+    + '<div class="field"><label for="pl-tags">タグ</label><input id="pl-tags"></div>' + '<div class="field"><label for="pl-category">カテゴリー</label>' + categorySelectHtml('', 'pl-category') + '</div>'
     + '<div class="small muted">座標 ' + roundCoord(r.lat) + ', ' + roundCoord(r.lng) + '</div></details>'
     + '<div class="field"><label>保存先</label>' + tierSegHtml('private') + '</div>'
     + '<div class="actions"><a class="btn" ' + mapsLinkAttrs(googleMapsNavUrl(r.lat, r.lng)) + '>🧭 Googleマップで開く</a><button class="btn" type="button" id="pl-cancel">キャンセル</button><button class="btn primary" type="button" id="pl-save">📌 保存</button></div>');
@@ -1474,6 +1555,8 @@ function showPinSheet(r) {
   sheetCleanup = () => { stopSheetDictation(); clearTempMarker(); };
   const getTier = bindTierSeg(sh);
   const getGenre = bindGenreChips(sh);
+  let plCategory = '';
+  bindCategorySelect(sh, 'pl-category', (c) => { plCategory = c; });
   bindSheetMic(sh, '#pl-mic', '#pl-memo', '#pl-voice');
   const imgs = [];
   const onFiles = async (fl) => {
@@ -1491,6 +1574,7 @@ function showPinSheet(r) {
       genre: getGenre(), comment: $('#pl-memo', sh).value, tier: getTier(),
     });
     input.tags = $('#pl-tags', sh).value;
+    input.category = plCategory;
     const note = createNote(input, state.settings);
     if (note.tier === 'private' && !vault.unlocked) { toast('プライベートに保存するにはロックを解除してください'); return; }
     for (const c of imgs) {
@@ -1706,8 +1790,10 @@ function bindTierSegNamed(root, name) {
 // ---------------- Evernote（.enex）の取りこみ ----------------
 
 let enexSummary = '';
+let enexCatMode = 'filename';
+let enexCatCustom = '';
 
-async function importEnexFiles(files, tier = 'private') {
+async function importEnexFiles(files, tier = 'private', catOpt = { mode: 'filename', custom: '' }) {
   const prog = $('#st-enex-progress');
   const fill = $('#st-enex-fill');
   const msg = $('#st-enex-msg');
@@ -1717,13 +1803,14 @@ async function importEnexFiles(files, tier = 'private') {
   if (result) result.textContent = '';
   const setProg = (done, total, text) => { if (fill) fill.style.width = (total ? Math.round(done / total * 100) : 0) + '%'; if (msg) msg.textContent = text; };
   let imported = 0, images = 0, skippedFiles = 0, places = 0, bookmarks = 0;
+  const catCounts = new Map();
   const errors = [];
   const parsed = [];
   for (const f of files) {
     try {
       const r = await parseEnex(await f.text());
       if (r.error) { errors.push(f.name + '：' + r.error); continue; }
-      parsed.push(...r.notes);
+      parsed.push(...r.notes.map((n) => ({ ...n, category: resolveImportCategory(f.name, catOpt) })));
     } catch (e) { errors.push(f.name + '：読みこめませんでした'); }
   }
   const total = parsed.length;
@@ -1738,6 +1825,7 @@ async function importEnexFiles(files, tier = 'private') {
         body: stripMediaMarks(n.body),
         tags: n.tags,
         tier,
+        category: n.category || '',
         url: n.url || '',
         createdAt: n.createdAt || Date.now(),
         updatedAt: n.updatedAt || n.createdAt || Date.now(),
@@ -1765,6 +1853,10 @@ async function importEnexFiles(files, tier = 'private') {
       note._dirty = true;
       await db.putNote(note);
       imported++;
+      if (note.category) {
+        catCounts.set(note.category, (catCounts.get(note.category) || 0) + 1);
+        addCustomCategory(note.category);
+      }
     } catch (e) { errors.push((n.title || '無題') + '：' + e.message); }
     setProg(i + 1, total, '取りこみ中… ' + (i + 1) + ' / ' + total);
     if (i % 5 === 4) await new Promise((r) => setTimeout(r, 0));
@@ -1775,6 +1867,7 @@ async function importEnexFiles(files, tier = 'private') {
   if (images) parts.push('画像 ' + images + '枚');
   if (places) parts.push('位置情報つき ' + places + '件（マップに表示）');
   if (bookmarks) parts.push('ブックマーク ' + bookmarks + '件');
+  for (const [c, k] of catCounts) parts.push('カテゴリー「' + c + '」に ' + k + '件取り込みました');
   if (skippedFiles) parts.push('画像以外の添付 ' + skippedFiles + '件は取りこんでいません');
   if (errors.length) parts.push('読めなかったもの：' + errors.join('、'));
   let summary = parts.join(' ・ ');
@@ -1827,6 +1920,12 @@ function renderSettings() {
     + '<div class="kv"><span>Firebase（ログイン・プライベートの同期）</span><b>' + (fbOk ? '設定ずみ' : '未設定') + '</b></div>'
     + '<div class="kv"><span>Google ログイン</span><b>' + (state.user ? esc(state.user.email || state.user.displayName || 'ログイン中') : '未ログイン') + '</b></div>'
     + '<div class="kv"><span>Google ドライブ（通常ノート）</span><b>' + (drOk ? (drive.connected ? '接続中' : '設定ずみ・未接続') : '未設定') + '</b></div>'
+    + '<div class="kv"><span>Google ドライブの保存先</span><b id="st-drivepath">' + esc(driveFolderPath()) + '</b></div>'
+    + '<details class="pin-more"><summary>保存先フォルダの名前を変える</summary><div class="grid2">'
+    + '<div class="field"><label for="st-driveparent">親フォルダ（ほかのアプリと共通）</label><input id="st-driveparent" value="' + esc(getDriveFolderNames().parentFolderName) + '"></div>'
+    + '<div class="field"><label for="st-driveapp">このアプリのフォルダ</label><input id="st-driveapp" value="' + esc(getDriveFolderNames().appFolderName) + '"></div></div>'
+    + '<div class="row"><button class="btn small" type="button" id="st-drivefolder-save">フォルダ名を保存</button></div>'
+    + '<p class="small muted">通常（Googleドライブ）のノートは、マイドライブの親フォルダの中にある、このアプリ用のフォルダに保存します。前の保存先「ノートアプリ (note-app)」に保存したファイルは、次に同期したときに新しいフォルダへ移します。</p></details>'
     + '<div class="kv"><span>同期の状態</span><b id="sync-state">' + esc(state.syncMsg || (fbOk || drOk ? '待機中' : 'ローカルモード（この端末に保存）')) + '</b></div>'
     + '<div class="row">'
     + (fbOk ? (state.user ? '<button class="btn small" type="button" id="st-signout">ログアウト</button>' : '<button class="btn small primary" type="button" id="st-signin">Google でログイン</button>') : '')
@@ -1859,6 +1958,11 @@ function renderSettings() {
     + '<div class="panel"><h2>🐘 Evernote（.enex）取り込み</h2>'
     + '<p class="small muted">Evernote でノートブックを「エクスポート」して作った .enex ファイルを取りこめます。複数まとめてえらべます。タイトル・本文・タグ・作成日・画像・元の URL・位置情報（地図のピン）を引き継ぎます。</p>'
     + '<div class="field"><label>取りこんだノートの保存先</label>' + tierSegHtml('private', 'enex') + '</div>'
+    + '<div class="field"><label>カテゴリー分類</label><div class="cat-modes" id="st-enex-catmode">'
+    + [['filename', 'ファイル名をカテゴリーにする'], ['custom', 'カテゴリーを指定する'], ['none', '未分類のまま']].map(([v, l]) => '<label class="row small"><input type="radio" name="enex-catmode" value="' + v + '"' + (enexCatMode === v ? ' checked' : '') + '> ' + l + '</label>').join('')
+    + '</div>'
+    + '<div class="row" id="st-enex-catcustom"' + (enexCatMode === 'custom' ? '' : ' style="display:none"') + '><input class="input" id="st-enex-catname" list="st-enex-catlist" placeholder="カテゴリー名（例：仕事）" value="' + esc(enexCatCustom) + '"><datalist id="st-enex-catlist">' + selectableCategories(state.notes, state.showPrivate && vault.unlocked, getCustomCategories()).map((c) => '<option value="' + esc(c) + '"></option>').join('') + '</datalist></div>'
+    + '<span class="tier-note">Evernote はノートブックごとに1つの .enex ファイルで書き出すので、初期値ではファイル名（例：仕事.enex → 「仕事」）をカテゴリーにします。Evernote のタグはそのままタグとして残ります。</span></div>'
     + '<div class="row"><label class="btn small primary">📂 .enex ファイルをえらぶ<input type="file" accept=".enex,application/xml,text/xml" multiple hidden id="st-enex"></label></div>'
     + '<div class="enex-progress hidden" id="st-enex-progress"><div class="bar"><div class="fill" id="st-enex-fill"></div></div><div class="small" id="st-enex-msg"></div></div>'
     + '<div class="small" id="st-enex-result">' + esc(enexSummary) + '</div></div>'
@@ -1939,10 +2043,23 @@ function renderSettings() {
     toast('APIキーを消して、OpenStreetMap にしました');
   });
   const enexTier = bindTierSegNamed(el, 'enex');
+  $$('input[name="enex-catmode"]', el).forEach((r) => r.addEventListener('change', () => {
+    enexCatMode = r.value;
+    const box = $('#st-enex-catcustom', el);
+    if (box) box.style.display = enexCatMode === 'custom' ? '' : 'none';
+  }));
+  $('#st-enex-catname', el)?.addEventListener('input', (e) => { enexCatCustom = e.target.value; });
   $('#st-enex', el)?.addEventListener('change', async (e) => {
     const files = [...(e.target.files || [])];
     e.target.value = '';
-    if (files.length) await importEnexFiles(files, enexTier());
+    if (files.length) await importEnexFiles(files, enexTier(), { mode: enexCatMode, custom: enexCatCustom });
+  });
+  $('#st-drivefolder-save', el)?.addEventListener('click', () => {
+    const names = setDriveFolderNames({ parentFolderName: $('#st-driveparent', el).value, appFolderName: $('#st-driveapp', el).value });
+    drive.resetFolders();
+    renderSettings();
+    toast('保存先を ' + driveFolderPath(names) + ' にしました');
+    if (drive.connected) sync?.sync().then(() => reloadNotes().then(renderAll));
   });
   $('#st-addgenre', el)?.addEventListener('click', addGenrePrompt);
   $$('[data-delgenre]', el).forEach((a) => a.onclick = async (e) => {

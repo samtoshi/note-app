@@ -477,3 +477,27 @@ input[type="checkbox"] { accent-color: var(--accent); }
 
 /* 地図（Leaflet / Google マップ）の内部の重なり順を地図の中に閉じ込め、シートや下のドックが地図の下に隠れないようにする */
 .mapwrap { isolation: isolate; z-index: 0; }
+
+/* ============================================================
+   v4：カテゴリー
+   ============================================================ */
+.catbar {
+  display: flex; align-items: center; gap: 6px; padding: 6px 12px 8px; overflow-x: auto; scrollbar-width: none;
+  border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0;
+}
+.catbar::-webkit-scrollbar { display: none; }
+.catbar-label { font-size: 13px; opacity: .8; flex: none; }
+.catchip { font-size: 12.5px; padding: 3px 10px; }
+.catchip .n { opacity: .7; font-size: 11.5px; margin-left: 2px; }
+.catchip.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.catchip.active .n { opacity: .85; }
+.catchip.add { border-style: dashed; color: var(--muted); }
+.badge.category { background: rgba(138, 164, 200, .12); color: #c9d6ea; border: 1px solid rgba(138, 164, 200, .35); font-weight: 600; }
+.cat-field select, .cat-select select { width: 100%; }
+.cat-select { display: block; }
+.cat-modes { display: grid; gap: 4px; }
+.cat-modes label { color: var(--text); font-weight: 500; font-size: 14px; }
+
+/* ラジオボタン・チェックボックスは横いっぱいに広げない */
+.field input[type="radio"], .field input[type="checkbox"], .cat-modes input { width: auto; flex: none; }
+.cat-modes label.row { justify-content: flex-start; gap: 8px; margin: 2px 0; }

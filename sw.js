@@ -1,5 +1,5 @@
 // オフラインでも使えるようにするサービスワーカー ＋ スマホの共有ボタン（Web Share Target）の受け取り
-const VERSION = 'v3';
+const VERSION = 'v4';
 const SHELL_CACHE = 'note-shell-' + VERSION;
 const SDK_CACHE = 'note-sdk-' + VERSION;
 const SHELL = [

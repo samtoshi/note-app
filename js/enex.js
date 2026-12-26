@@ -253,3 +253,23 @@ export function enexNoteType(n) {
   }
   return 'memo';
 }
+
+// ---------------- カテゴリー分類 ----------------
+
+/** .enex のファイル名からカテゴリー名を作る（「仕事.enex」→「仕事」）。Evernote はノートブックごとに1ファイルで書き出す */
+export function categoryFromFilename(filename) {
+  let s = String(filename || '').split(/[\\/]/).pop();
+  try { s = decodeURIComponent(s); } catch { /* そのまま */ }
+  s = s.replace(/\.enex$/i, '').replace(/\s+/g, ' ').trim();
+  return s.slice(0, 40);
+}
+
+/**
+ * 取りこみ時のカテゴリーを決める。
+ * mode: 'filename'（ファイル名をカテゴリーにする・初期値）/ 'custom'（指定したカテゴリー）/ 'none'（未分類）
+ */
+export function resolveImportCategory(filename, { mode = 'filename', custom = '' } = {}) {
+  if (mode === 'none') return '';
+  if (mode === 'custom') return String(custom || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  return categoryFromFilename(filename);
+}

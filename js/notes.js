@@ -68,6 +68,7 @@ export function createNote(input = {}, settings = DEFAULT_SETTINGS, now = Date.n
     tags: parseTags(input.tags),
     tier: normalizeTier(input.tier, settings?.defaultTier),
     genre: input.genre || null,
+    category: normalizeCategory(input.category),
     place: null,
     url: input.url ? String(input.url).trim() : '',
     receipt: null,
@@ -110,6 +111,7 @@ export function updateNote(note, patch = {}, now = Date.now()) {
     next.receipt = patch.receipt ? { date: patch.receipt.date || '', vendor: String(patch.receipt.vendor || '').trim(), amount: num(patch.receipt.amount) } : null;
   }
   if (patch.title !== undefined) next.title = String(patch.title).trim();
+  if (patch.category !== undefined) next.category = normalizeCategory(patch.category);
   return next;
 }
 
@@ -136,7 +138,7 @@ export function normalizeText(s) {
 export function searchHaystack(note) {
   return normalizeText([
     note.title, note.body, (note.tags || []).join(' '), note.url,
-    note.place?.name, note.place?.address, note.place?.category,
+    note.place?.name, note.place?.address, note.place?.category, note.category,
     note.receipt?.vendor, note.receipt?.amount != null ? String(note.receipt.amount) : '', note.receipt?.date,
     ...(note.attachments || []).map((a) => a.name),
   ].filter(Boolean).join('\n'));
@@ -155,13 +157,18 @@ export function matchesQuery(note, query) {
  * filters: { query, type, genre, tier, tag, includeDeleted, onlyDeleted }
  */
 export function filterNotes(notes, filters = {}) {
-  const { query = '', type = 'all', genre = 'all', tier = 'all', tag = '', includeDeleted = false, onlyDeleted = false } = filters;
+  const { query = '', type = 'all', genre = 'all', tier = 'all', tag = '', category = 'all', includeDeleted = false, onlyDeleted = false } = filters;
   return (notes || []).filter((n) => {
     if (onlyDeleted ? !n.deleted : (!includeDeleted && n.deleted)) return false;
     if (type && type !== 'all' && n.type !== type) return false;
     if (tier && tier !== 'all' && n.tier !== tier) return false;
     if (genre && genre !== 'all' && (n.genre || (n.type === 'place' ? 'other' : '')) !== genre) return false;
     if (tag && !(n.tags || []).includes(tag)) return false;
+    if (category && category !== 'all') {
+      const c = normalizeCategory(n.category);
+      if (category === UNCATEGORIZED) { if (c) return false; }
+      else if (c !== category) return false;
+    }
     return matchesQuery(n, query);
   });
 }
@@ -230,4 +237,93 @@ export function formatDate(ts) {
   if (sameDay) return p(d.getHours()) + ':' + p(d.getMinutes());
   if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + '/' + d.getDate();
   return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+}
+
+// ---------------- カテゴリー ----------------
+
+/** カテゴリーの絞りこみで「未分類」を表す値 */
+export const UNCATEGORIZED = '__none__';
+
+/** 最初から用意しておくカテゴリー */
+export const DEFAULT_CATEGORIES = ['仕事', '生活', 'アイデア', '読書・学習', '買い物・グルメ', '経費'];
+
+export const CUSTOM_CATEGORIES_KEY = 'note-app-categories';
+
+/** カテゴリー名をそろえる（前後の空白を取り、長すぎるものは切る） */
+export function normalizeCategory(c) {
+  return String(c ?? '').normalize('NFC').replace(/\s+/g, ' ').trim().slice(0, 40);
+}
+
+function readCustom(storage) {
+  try {
+    const v = JSON.parse(storage?.getItem(CUSTOM_CATEGORIES_KEY) || '[]');
+    return Array.isArray(v) ? v.map(normalizeCategory).filter(Boolean) : [];
+  } catch { return []; }
+}
+
+/** 自分で追加したカテゴリー（localStorage） */
+export function getCustomCategories(storage = globalThis.localStorage) { return readCustom(storage); }
+
+export function addCustomCategory(name, storage = globalThis.localStorage) {
+  const c = normalizeCategory(name);
+  if (!c) return readCustom(storage);
+  const list = readCustom(storage);
+  if (!list.includes(c) && !DEFAULT_CATEGORIES.includes(c)) list.push(c);
+  try { storage?.setItem(CUSTOM_CATEGORIES_KEY, JSON.stringify(list)); } catch { /* 保存できなくても動く */ }
+  return list;
+}
+
+export function removeCustomCategory(name, storage = globalThis.localStorage) {
+  const c = normalizeCategory(name);
+  const list = readCustom(storage).filter((x) => x !== c);
+  try { storage?.setItem(CUSTOM_CATEGORIES_KEY, JSON.stringify(list)); } catch { /* ignore */ }
+  return list;
+}
+
+/**
+ * カテゴリーの一覧と件数。
+ * notes には applyPrivateVisibility を通したあとのノートを渡す（プライベート表示 OFF ならプライベートを含まない）。
+ * 標準カテゴリー ＋ 自分で追加したカテゴリー ＋ 表示中のノートについているカテゴリー。
+ * 非表示のプライベートノートにしかないカテゴリーは、プライベート表示 OFF のとき出てこない。
+ */
+export function categoryList(visibleNotes, custom = [], defaults = DEFAULT_CATEGORIES, hiddenOnly = []) {
+  const counts = new Map();
+  let uncategorized = 0;
+  for (const n of visibleNotes || []) {
+    if (n.deleted) continue;
+    const c = normalizeCategory(n.category);
+    if (!c) { uncategorized++; continue; }
+    counts.set(c, (counts.get(c) || 0) + 1);
+  }
+  const names = [];
+  const hide = new Set((hiddenOnly || []).map(normalizeCategory));
+  for (const c of [...defaults, ...(custom || []).map(normalizeCategory), ...counts.keys()]) {
+    if (c && !names.includes(c) && !(hide.has(c) && !counts.has(c))) names.push(c);
+  }
+  return { categories: names.map((name) => ({ name, count: counts.get(name) || 0 })), uncategorized };
+}
+
+/**
+ * 選択肢に出すカテゴリー（エディタ・ダイアログ用）。
+ * 非表示のプライベートノートにしか使われていないカテゴリーは、プライベート表示 OFF のとき出さない。
+ */
+export function selectableCategories(allNotes, showPrivate, custom = [], defaults = DEFAULT_CATEGORIES) {
+  const live = (allNotes || []).filter((n) => !n.deleted);
+  const visible = applyPrivateVisibility(live, showPrivate);
+  const visibleCats = new Set(visible.map((n) => normalizeCategory(n.category)).filter(Boolean));
+  const hiddenOnly = new Set(live.filter((n) => n.tier === 'private').map((n) => normalizeCategory(n.category)).filter((c) => c && !visibleCats.has(c)));
+  const out = [];
+  for (const c of [...defaults, ...(custom || []).map(normalizeCategory), ...visibleCats]) {
+    if (!c || out.includes(c)) continue;
+    if (!showPrivate && hiddenOnly.has(c) && !defaults.includes(c)) continue;
+    out.push(c);
+  }
+  return out;
+}
+
+/** プライベートのノートにしか付いていないカテゴリー（プライベート表示 OFF のときに隠す対象） */
+export function privateOnlyCategories(allNotes) {
+  const live = (allNotes || []).filter((n) => !n.deleted);
+  const open = new Set(live.filter((n) => n.tier !== 'private').map((n) => normalizeCategory(n.category)).filter(Boolean));
+  return [...new Set(live.filter((n) => n.tier === 'private').map((n) => normalizeCategory(n.category)).filter((c) => c && !open.has(c)))];
 }

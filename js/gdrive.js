@@ -1,13 +1,48 @@
 // Google ドライブ連携（Google Identity Services のトークン方式 ＋ Drive API v3）
 // - 使う権限は drive.file だけ（このアプリが作ったファイルと、アプリ専用フォルダだけにさわれる）
-// - 通常（Googleドライブ）のノートを、アプリ専用フォルダ「ノートアプリ (note-app)」に JSON と画像で保存する
+// - 通常（Googleドライブ）のノートを、マイドライブ / アプリDATA / note-app に JSON と画像で保存する
+//   （「アプリDATA」はほかのアプリでも使える共通の親フォルダ）
 import { getDriveClientId, isDriveConfigured } from './firebase-config.js';
 
 const GIS_SRC = 'https://accounts.google.com/gsi/client';
 const SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
-export const FOLDER_NAME = 'ノートアプリ (note-app)';
+/** 以前の保存先（マイドライブ直下）。ここにあるファイルは新しいフォルダへ移す */
+export const LEGACY_FOLDER_NAME = 'ノートアプリ (note-app)';
+export const DEFAULT_PARENT_FOLDER_NAME = 'アプリDATA';
+export const DEFAULT_APP_FOLDER_NAME = 'note-app';
+const PARENT_NAME_KEY = 'note-app-drive-parent-folder';
+const APP_NAME_KEY = 'note-app-drive-app-folder';
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+function cleanFolderName(v, fallback) {
+  const s = String(v ?? '').replace(/[\\/]/g, '').trim();
+  return s || fallback;
+}
+
+/** 設定されたフォルダ名（localStorage）。初期値は アプリDATA / note-app */
+export function getDriveFolderNames(storage = globalThis.localStorage) {
+  let p = '', a = '';
+  try { p = storage?.getItem(PARENT_NAME_KEY) || ''; a = storage?.getItem(APP_NAME_KEY) || ''; } catch { /* ignore */ }
+  return { parentFolderName: cleanFolderName(p, DEFAULT_PARENT_FOLDER_NAME), appFolderName: cleanFolderName(a, DEFAULT_APP_FOLDER_NAME) };
+}
+
+export function setDriveFolderNames({ parentFolderName, appFolderName } = {}, storage = globalThis.localStorage) {
+  try {
+    const p = cleanFolderName(parentFolderName, DEFAULT_PARENT_FOLDER_NAME);
+    const a = cleanFolderName(appFolderName, DEFAULT_APP_FOLDER_NAME);
+    if (p === DEFAULT_PARENT_FOLDER_NAME) storage?.removeItem(PARENT_NAME_KEY); else storage?.setItem(PARENT_NAME_KEY, p);
+    if (a === DEFAULT_APP_FOLDER_NAME) storage?.removeItem(APP_NAME_KEY); else storage?.setItem(APP_NAME_KEY, a);
+  } catch { /* ignore */ }
+  return getDriveFolderNames(storage);
+}
+
+export function driveFolderPath(names = getDriveFolderNames()) {
+  return 'マイドライブ / ' + names.parentFolderName + ' / ' + names.appFolderName;
+}
+
+const escQ = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 const TOKEN_KEY = 'note-app:gdrive-token';
 
 export function driveConfigured() {
@@ -33,6 +68,8 @@ export class GoogleDrive {
     this.token = null;
     this.expiresAt = 0;
     this.folderId = null;
+    this.parentFolderId = null;
+    this.migrated = false;
     try {
       const t = JSON.parse(sessionStorage.getItem(TOKEN_KEY) || 'null');
       if (t && t.expiresAt > Date.now() + 60000) { this.token = t.token; this.expiresAt = t.expiresAt; }
@@ -64,7 +101,7 @@ export class GoogleDrive {
 
   disconnect() {
     const t = this.token;
-    this.token = null; this.expiresAt = 0; this.folderId = null;
+    this.token = null; this.expiresAt = 0; this.folderId = null; this.parentFolderId = null; this.migrated = false;
     try { sessionStorage.removeItem(TOKEN_KEY); } catch {}
     try { if (t) globalThis.google?.accounts?.oauth2?.revoke(t, () => {}); } catch {}
   }
@@ -77,18 +114,60 @@ export class GoogleDrive {
     return res;
   }
 
-  async ensureFolder() {
-    if (this.folderId) return this.folderId;
-    const q = "mimeType='application/vnd.google-apps.folder' and name='" + FOLDER_NAME.replace(/'/g, "\\'") + "' and trashed=false";
+  /** フォルダ名の設定を変えたとき、覚えているフォルダ ID を捨てる */
+  resetFolders() { this.folderId = null; this.parentFolderId = null; this.migrated = false; }
+
+  async findFolder(name, parentId) {
+    const q = "mimeType='" + FOLDER_MIME + "' and name='" + escQ(name) + "' and '" + escQ(parentId) + "' in parents and trashed=false";
     const res = await this.api(API + '/files?' + new URLSearchParams({ q, spaces: 'drive', fields: 'files(id,name)', pageSize: '10' }));
     const json = await res.json();
-    if (json.files?.length) { this.folderId = json.files[0].id; return this.folderId; }
+    return json.files?.[0]?.id || null;
+  }
+
+  async createFolder(name, parentId) {
     const created = await this.api(API + '/files?fields=id', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' }),
+      body: JSON.stringify({ name, mimeType: FOLDER_MIME, parents: [parentId] }),
     });
-    this.folderId = (await created.json()).id;
+    return (await created.json()).id;
+  }
+
+  async findOrCreateFolder(name, parentId) {
+    return (await this.findFolder(name, parentId)) || (await this.createFolder(name, parentId));
+  }
+
+  /**
+   * マイドライブ / parentFolderName（アプリDATA）/ appFolderName（note-app）を用意して、アプリ用フォルダの ID を返す。
+   * 以前の保存先「ノートアプリ (note-app)」がマイドライブ直下にあれば、その中のファイルを新しいフォルダへ移す。
+   */
+  async ensureFolder() {
+    if (this.folderId) return this.folderId;
+    const { parentFolderName, appFolderName } = getDriveFolderNames();
+    this.parentFolderId = await this.findOrCreateFolder(parentFolderName, 'root');
+    this.folderId = await this.findOrCreateFolder(appFolderName, this.parentFolderId);
+    if (!this.migrated) {
+      this.migrated = true;
+      try { await this.migrateLegacyFolder(); } catch (e) { console.warn('以前のフォルダからの移動をスキップしました', e); }
+    }
     return this.folderId;
+  }
+
+  async migrateLegacyFolder() {
+    const legacy = await this.findFolder(LEGACY_FOLDER_NAME, 'root');
+    if (!legacy || legacy === this.folderId || legacy === this.parentFolderId) return 0;
+    let moved = 0;
+    let pageToken = '';
+    do {
+      const p = new URLSearchParams({ q: "'" + legacy + "' in parents and trashed=false", fields: 'nextPageToken,files(id,name)', pageSize: '1000', spaces: 'drive' });
+      if (pageToken) p.set('pageToken', pageToken);
+      const json = await (await this.api(API + '/files?' + p)).json();
+      for (const f of json.files || []) {
+        await this.api(API + '/files/' + f.id + '?' + new URLSearchParams({ addParents: this.folderId, removeParents: legacy, fields: 'id,parents' }), { method: 'PATCH' });
+        moved++;
+      }
+      pageToken = json.nextPageToken || '';
+    } while (pageToken);
+    return moved;
   }
 
   /** アプリ専用フォルダのファイル一覧 */
