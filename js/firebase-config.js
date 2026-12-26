@@ -10,6 +10,9 @@ export const firebaseConfig = {
   authDomain: 'note-app-957fb.firebaseapp.com',
   projectId: 'note-app-957fb',
   storageBucket: 'note-app-957fb.firebasestorage.app',
+  // Firebase Storage は無料プラン（Spark）では使えないため標準では使わない。プライベートの添付も Firestore に保存する
+  // （Storage を有効にしたプロジェクトで使いたいときだけ enableStorage: true にする）
+  enableStorage: false,
   messagingSenderId: '550747588301',
   appId: '1:550747588301:web:ac8939592fc0eda5958b84',
 };

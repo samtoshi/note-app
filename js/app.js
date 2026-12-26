@@ -29,6 +29,9 @@ import {
 } from './firebase-config.js';
 import { SyncEngine } from './sync.js';
 import { Dictation, isSpeechSupported, insertText } from './voice.js';
+import {
+  isSmartphoneDevice, PrivateViewGate, getStoredCredentialId, setStoredCredentialId, registerBiometric, PC_ONLY_MSG,
+} from './biometric.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -40,6 +43,14 @@ export function esc(s) {
 const db = new NoteDB();
 const vault = new Vault(db);
 const drive = new GoogleDrive();
+
+// プライベートはスマホでだけ、指紋認証に成功したときだけ表示する
+const PHONE = isSmartphoneDevice();
+const privateGate = new PrivateViewGate({ isPhone: PHONE });
+/** プライベートを表示してよいか */
+function privateVisible() { return PHONE && privateGate.canShow && privateVisible(); }
+/** 新しいノートの保存先：PC ではいつも通常（Googleドライブ）。プライベートはスマホでだけ見られるため */
+function defaultTierForDevice() { return PHONE ? state.settings.defaultTier : 'drive'; }
 
 const state = {
   notes: [],
@@ -110,7 +121,7 @@ function tierBadge(tier) {
 
 /** 表示してよいノート（プライベート表示 OFF ならプライベートを除く） */
 function shownNotes() {
-  return applyPrivateVisibility(state.notes, state.showPrivate && vault.unlocked);
+  return applyPrivateVisibility(state.notes, privateVisible());
 }
 
 function visibleNotes() {
@@ -202,7 +213,9 @@ async function openNote(id) {
   await flushSave();
   const n = state.notes.find((x) => x.id === id) || (await db.getNote(id));
   if (!n) return;
+  if (n.tier === 'private' && !PHONE) { toast(PC_ONLY_MSG); return; }
   if (n.tier === 'private' && !vault.unlocked) { showLock(); return; }
+  if (n.tier === 'private' && !privateVisible()) { toast('🔒 プライベートのノートは「プライベート表示」を ON（指紋認証）にすると見られます'); return; }
   state.selectedId = id;
   state.draft = structuredClone(n);
   state.isNew = false;
@@ -217,7 +230,7 @@ async function newNote(type = 'memo', extra = {}) {
   if (!vault.unlocked && state.settings.defaultTier === 'private' && extra.tier !== 'drive') {
     // ロック中でも通常ノートは作れる
   }
-  const note = createNote({ type, ...extra }, state.settings);
+  const note = createNote({ type, ...extra, tier: extra.tier || defaultTierForDevice() }, state.settings);
   if (note.tier === 'private' && !vault.unlocked) note.tier = 'drive';
   state.draft = note;
   state.selectedId = note.id;
@@ -273,8 +286,8 @@ async function restoreCurrent() {
 }
 
 function noticePrivateHidden(note) {
-  if (note && note.tier === 'private' && !note.deleted && !draftIsEmpty(note) && !(state.showPrivate && vault.unlocked)) {
-    toast('🔒 プライベートに保存しました（表示するには右の「プライベート表示」をON）');
+  if (note && note.tier === 'private' && !note.deleted && !draftIsEmpty(note) && !(privateVisible())) {
+    toast(PHONE ? '🔒 プライベートに保存しました（表示するには「プライベート表示」を ON にして指紋認証）' : '🔒 プライベートに保存しました（プライベートはスマホの指紋認証でだけ見られます）');
   }
 }
 
@@ -300,9 +313,11 @@ function renderShell() {
       </div>
       <div class="top-actions">
         <span class="mode-chip" id="mode-chip">ローカルモード</span>
-        <label class="priv-toggle" id="priv-toggle-top" title="チェックを入れるとプライベートのノートとピンを表示します">
+        ${PHONE ? `<label class="priv-toggle" id="priv-toggle-top" title="指紋認証に成功するとプライベートのノートとピンを表示します">
           <input type="checkbox" class="show-private"><span class="box"></span><span>プライベート表示</span>
-        </label>
+        </label>` : `<button type="button" class="priv-toggle pc-private-lock" id="priv-toggle-top" title="プライベートはスマホ（指紋認証）からのみ閲覧できます">
+          <span>🔒 スマホ専用</span>
+        </button>`}
         <button class="btn icon" id="lock-btn" type="button" title="プライベートをロック">🔓</button>
         <button class="btn icon" id="settings-btn" type="button" title="設定">⚙️</button>
       </div>
@@ -337,9 +352,11 @@ function renderShell() {
           <input id="search-m" type="search" placeholder="検索" autocomplete="off" enterkeyhint="search">
           <button class="clear hidden" id="search-m-clear" type="button" aria-label="検索をクリア">✕</button>
         </div>
-        <label class="priv-toggle" id="priv-toggle-bottom" title="チェックを入れるとプライベートのノートとピンを表示します">
+        ${PHONE ? `<label class="priv-toggle" id="priv-toggle-bottom" title="指紋認証に成功するとプライベートのノートとピンを表示します">
           <input type="checkbox" class="show-private"><span class="box"></span><span>プライベート表示</span>
-        </label>
+        </label>` : `<button type="button" class="priv-toggle pc-private-lock" id="priv-toggle-bottom" title="プライベートはスマホ（指紋認証）からのみ閲覧できます">
+          <span>🔒 スマホ専用</span>
+        </button>`}
       </div>
       <div class="dock-row dock-actions">
         <button type="button" class="dock-btn" data-dock="memo"><span class="e">＋</span>メモ</button>
@@ -380,6 +397,7 @@ function bindShell() {
     $(cid).onclick = () => { setQuery('', null); s.focus(); };
   }
   $$('.show-private').forEach((cb) => cb.addEventListener('change', () => setShowPrivate(cb.checked)));
+  $$('.pc-private-lock').forEach((b) => b.addEventListener('click', () => toast(PC_ONLY_MSG)));
   $$('[data-dock]').forEach((b) => b.onclick = () => {
     const a = b.dataset.dock;
     if (a === 'memo') newNote('memo');
@@ -444,7 +462,7 @@ function renderSidebar() {
   const shown = shownNotes();
   const live = shown.filter((n) => !n.deleted);
   const tc = countBy(shown, 'type');
-  const privOn = state.showPrivate && vault.unlocked;
+  const privOn = privateVisible();
   const pc = live.filter((n) => n.tier === 'private').length;
   const dc = live.filter((n) => n.tier === 'drive').length;
   const trashN = shown.filter((n) => n.deleted).length;
@@ -501,7 +519,7 @@ function renderFilters() {
     chip('すべて', state.type === 'all' && state.tier === 'all' && !state.tag && state.genre === 'all', 'data-f="reset"'),
     ...NOTE_TYPES.map((t) => chip(t.emoji + ' ' + t.label, state.type === t.id, 'data-type="' + t.id + '"')),
     chip('☁️ Googleドライブ', state.tier === 'drive', 'data-tier="drive"', 'drive'),
-    (state.showPrivate && vault.unlocked) ? chip('🔒 プライベート', state.tier === 'private', 'data-tier="private"', 'private') : '',
+    (privateVisible()) ? chip('🔒 プライベート', state.tier === 'private', 'data-tier="private"', 'private') : '',
     state.tag ? chip('# ' + esc(state.tag) + ' ✕', true, 'data-f="tag"') : '',
     state.genre !== 'all' ? chip(ginfo(state.genre).emoji + ' ' + esc(ginfo(state.genre).label) + ' ✕', true, 'data-f="genre"') : '',
   ].join('');
@@ -523,7 +541,7 @@ function renderCategoryBar() {
   const base = filterNotes(shownNotes(), {
     query: state.query, type: state.type, tier: state.tier, genre: state.genre, tag: state.tag, onlyDeleted: state.trash,
   });
-  const privOn = state.showPrivate && vault.unlocked;
+  const privOn = privateVisible();
   const { categories, uncategorized } = categoryList(base, getCustomCategories(), undefined, privOn ? [] : privateOnlyCategories(state.notes));
   const chip = (label, value, count) => '<button type="button" class="chip catchip' + (state.category === value ? ' active' : '') + '" data-cat="' + esc(value) + '">' + label + (count != null ? ' <span class="n">' + count + '</span>' : '') + '</button>';
   el.innerHTML = '<span class="catbar-label">🗂️</span>'
@@ -548,7 +566,7 @@ function renderCategoryBar() {
 /** エディタ・ダイアログのカテゴリー選択（＋ 新規カテゴリー） */
 function categorySelectHtml(current, id = 'f-category') {
   const cur = normalizeCategory(current);
-  const opts = selectableCategories(state.notes, state.showPrivate && vault.unlocked, getCustomCategories());
+  const opts = selectableCategories(state.notes, privateVisible(), getCustomCategories());
   if (cur && !opts.includes(cur)) opts.push(cur);
   return '<div class="cat-select"><select class="input" id="' + id + '" data-catsel aria-label="カテゴリー">'
     + '<option value=""' + (!cur ? ' selected' : '') + '>未分類</option>'
@@ -635,7 +653,7 @@ async function renderDetail() {
   if (!el) return;
   const d = state.draft;
   if (!d) {
-    el.innerHTML = '<div class="welcome"><div><div class="big">🗒️</div><p>ノートをえらぶか、＋ で新しく作成します</p><p class="small">新しいノートの保存先：' + tierInfo(state.settings.defaultTier).emoji + ' ' + esc(tierInfo(state.settings.defaultTier).long) + '</p></div></div>';
+    el.innerHTML = '<div class="welcome"><div><div class="big">🗒️</div><p>ノートをえらぶか、＋ で新しく作成します</p><p class="small">新しいノートの保存先：' + tierInfo(defaultTierForDevice()).emoji + ' ' + esc(tierInfo(defaultTierForDevice()).long) + '</p></div></div>';
     return;
   }
   const tier = tierInfo(d.tier);
@@ -725,7 +743,8 @@ async function renderDetail() {
     d.tier = t;
     for (const a of d.attachments || []) { const att = await db.getAttachment(a.id); if (att) await db.putAttachment({ ...att, _syncedPrivate: false, _syncedDrive: false }); }
     await persistDraft(true); renderDetail(); renderList(); renderSidebar();
-    toast(tierInfo(t).emoji + ' ' + tierInfo(t).long + ' に変更しました');
+    if (t === 'private' && !PHONE) toast('🔒 プライベートに変更しました（プライベートはスマホの指紋認証でだけ見られます）');
+    else toast(tierInfo(t).emoji + ' ' + tierInfo(t).long + ' に変更しました');
   });
   bind('#pin-note', 'click', async () => { d.pinned = !d.pinned; await persistDraft(true); renderDetail(); renderList(); });
   bind('#delete-btn', 'click', deleteCurrent);
@@ -874,7 +893,7 @@ function todayLocal() {
 }
 
 function startReceipt() {
-  const def = state.settings.defaultTier;
+  const def = defaultTierForDevice();
   const sh = sheet(`<h2>🧾 レシート撮影</h2>
     <div class="attachments" id="rc-preview"></div>
     <div class="row">
@@ -926,13 +945,13 @@ function startReceipt() {
     closeSheet();
     renderAll();
     sync?.schedule();
-    if (tier === 'private' && !(state.showPrivate && vault.unlocked)) noticePrivateHidden(note);
+    if (tier === 'private' && !(privateVisible())) noticePrivateHidden(note);
     else toast('🧾 レシートを保存しました（' + tierInfo(tier).label + '）');
   };
 }
 
 function showBookmarkDialog(prefill = {}) {
-  const def = prefill.tier || state.settings.defaultTier;
+  const def = prefill.tier || defaultTierForDevice();
   const sh = sheet(`<h2>🔖 URLブックマーク</h2>
     <div class="field"><label>URL</label><input type="url" id="bm-url" inputmode="url" placeholder="https://" value="${esc(prefill.url || '')}"></div>
     <div class="row"><button class="btn small" type="button" id="bm-clip">📋 クリップボードから貼りつけ</button></div>
@@ -973,7 +992,7 @@ function showBookmarkDialog(prefill = {}) {
     await openNote(note.id);
     renderSidebar();
     sync?.schedule();
-    if (note.tier === 'private' && !(state.showPrivate && vault.unlocked)) noticePrivateHidden(note);
+    if (note.tier === 'private' && !(privateVisible())) noticePrivateHidden(note);
     else toast('🔖 ブックマークを保存しました');
   };
   if (prefill.sharedId) sh.dataset.shared = '1';
@@ -1591,7 +1610,7 @@ function showPinSheet(r) {
     hideResults();
     renderGenreBar(); drawSavedPins(); renderSidebar(); renderList();
     sync?.schedule();
-    if (note.tier === 'private' && !(state.showPrivate && vault.unlocked)) noticePrivateHidden(note);
+    if (note.tier === 'private' && !(privateVisible())) noticePrivateHidden(note);
     else toast('📌 ' + displayTitle(note) + ' をピン止めしました（' + tierInfo(note.tier).label + '）');
   };
 }
@@ -1600,7 +1619,7 @@ function showPinSheet(r) {
 async function showPinDetail(id) {
   const n = state.notes.find((x) => x.id === id);
   if (!n) return;
-  if (n.tier === 'private' && !(state.showPrivate && vault.unlocked)) return;
+  if (n.tier === 'private' && !(privateVisible())) return;
   const g = ginfo(n.genre);
   const sh = sheet('<div class="pin-detail-head"><h2>' + g.emoji + ' ' + esc(displayTitle(n)) + '</h2>'
     + '<div class="row small"><span class="badge genre" style="--gc:' + g.color + '">' + g.emoji + ' ' + esc(g.label) + '</span>' + tierBadge(n.tier) + '</div>'
@@ -1638,25 +1657,71 @@ async function showPinDetail(id) {
 // ---------------- プライベート表示のチェック ----------------
 
 function syncPrivateToggles() {
-  const on = state.showPrivate && vault.unlocked;
+  const on = privateVisible();
   $$('.show-private').forEach((cb) => { cb.checked = on; });
   $$('.priv-toggle').forEach((l) => l.classList.toggle('on', on));
   document.body.classList.toggle('private-shown', on);
 }
 
 async function setShowPrivate(on) {
-  if (on && !vault.unlocked) {
-    state.showPrivate = true; // 解除できたら表示する
+  if (!PHONE) {
+    // PC ではプライベートを表示できない
+    state.showPrivate = false;
+    privateGate.lock();
     syncPrivateToggles();
-    showLock();
+    if (on) toast(PC_ONLY_MSG);
     return;
   }
-  state.showPrivate = !!on;
-  if (!state.showPrivate) {
-    if (state.tier === 'private') state.tier = 'all';
-    if (state.draft?.tier === 'private') { await flushSave(); state.draft = null; state.selectedId = null; $('.main').classList.remove('show-detail'); }
-    if ($('#sheet')?.dataset.pin === 'detail' && $('#sheet .badge.private')) closeSheet();
+  if (on) {
+    // 指紋の登録（未登録なら）または指紋の確認。成功したときだけ ON
+    syncPrivateToggles(); // 認証が終わるまでは OFF のまま見せる
+    const wasRegistered = !!getStoredCredentialId();
+    if (!wasRegistered) toast('指紋認証を登録します。指紋センサーに触れてください');
+    const r = await privateGate.requestUnlock();
+    if (!r.shown) {
+      state.showPrivate = false;
+      syncPrivateToggles();
+      if (r.message) toast(r.message);
+      return;
+    }
+    if (r.registered) toast('指紋認証を登録しました');
+    if (!vault.unlocked) {
+      if (vault.mode === 'device') {
+        try { await vault.unlockDevice(); } catch (e) { toast(e.message); }
+      }
+      if (!vault.unlocked) {
+        // 合言葉モードでロック中：指紋のあとに合言葉を入れてもらう
+        state.showPrivate = true;
+        syncPrivateToggles();
+        showLock();
+        return;
+      }
+    }
+    state.showPrivate = true;
+    syncPrivateToggles();
+    renderAll();
+    sync?.schedule();
+    return;
   }
+  state.showPrivate = false;
+  privateGate.lock();
+  if (state.tier === 'private') state.tier = 'all';
+  if (state.draft?.tier === 'private') { await flushSave(); state.draft = null; state.selectedId = null; $('.main').classList.remove('show-detail'); }
+  if ($('#sheet')?.dataset.pin === 'detail' && $('#sheet .badge.private')) closeSheet();
+  syncPrivateToggles();
+  renderAll();
+}
+
+/** 画面が隠れたらプライベート表示を OFF にもどす（もどってきたらまた指紋認証） */
+function relockPrivateView() {
+  const was = privateGate.onVisibility(true);
+  if (!state.showPrivate && !was) return;
+  state.showPrivate = false;
+  if (state.tier === 'private') state.tier = 'all';
+  if (state.draft?.tier === 'private') {
+    flushSave().then(() => { state.draft = null; state.selectedId = null; $('.main')?.classList.remove('show-detail'); renderAll(); });
+  }
+  if ($('#sheet')?.dataset.pin === 'detail' && $('#sheet .badge.private')) closeSheet();
   syncPrivateToggles();
   renderAll();
 }
@@ -1733,6 +1798,7 @@ function lockNow() {
   flushSave().then(() => {
     vault.lock();
     state.showPrivate = false;
+    privateGate.lock();
     if (state.draft?.tier === 'private') closeDetail();
     syncPrivateToggles();
     renderAll();
@@ -1741,6 +1807,7 @@ function lockNow() {
 }
 
 function showLock() {
+  if (!PHONE) { toast(PC_ONLY_MSG); return; } // PC ではプライベートを解除できない
   if ($('.lockscreen')) return;
   const pass = vault.mode === 'passphrase';
   const el = document.createElement('div');
@@ -1761,7 +1828,7 @@ function showLock() {
   };
   $('#lock-open', el).onclick = open;
   $('#lock-pass', el)?.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
-  $('#lock-skip', el).onclick = () => { state.showPrivate = false; el.remove(); syncPrivateToggles(); renderAll(); };
+  $('#lock-skip', el).onclick = () => { state.showPrivate = false; privateGate.lock(); el.remove(); syncPrivateToggles(); renderAll(); };
   setTimeout(() => $('#lock-pass', el)?.focus(), 50);
 }
 
@@ -1871,7 +1938,7 @@ async function importEnexFiles(files, tier = 'private', catOpt = { mode: 'filena
   if (skippedFiles) parts.push('画像以外の添付 ' + skippedFiles + '件は取りこんでいません');
   if (errors.length) parts.push('読めなかったもの：' + errors.join('、'));
   let summary = parts.join(' ・ ');
-  if (imported && tier === 'private' && !(state.showPrivate && vault.unlocked)) {
+  if (imported && tier === 'private' && !(privateVisible())) {
     summary += '。🔒 プライベートのノートは、右の「プライベート表示」を ON にすると表示されます';
   }
   enexSummary = summary;
@@ -1891,17 +1958,24 @@ function renderSettings() {
   const fbOk = isFirebaseConfigured(fbCfg);
   const drId = getDriveClientId();
   const drOk = isDriveConfigured(drId);
-  const privOn = state.showPrivate && vault.unlocked;
+  const privOn = privateVisible();
   const live = shownNotes().filter((n) => !n.deleted);
   const priv = live.filter((n) => n.tier === 'private').length;
   el.innerHTML = '<div class="settings-inner">'
     + '<div class="panel"><h2>⚙️ 設定</h2><p class="small muted">ノート ' + live.length + '件（☁️ Googleドライブ ' + (live.length - priv) + '件' + (privOn ? ' ・ 🔒 プライベート ' + priv + '件' : '') + '）</p>'
-    + '<div class="field"><label>プライベートの表示</label><label class="priv-toggle inline"><input type="checkbox" class="show-private"' + (state.showPrivate ? ' checked' : '') + '><span class="box"></span><span>プライベート表示</span></label>'
-    + '<span class="tier-note">チェックを入れると、プライベートのノートとマップのピンを表示します。アプリを開いたときはいつも OFF です。</span></div>'
+    + (PHONE
+      ? '<div class="field"><label>プライベートの表示</label><label class="priv-toggle inline"><input type="checkbox" class="show-private"' + (privateVisible() ? ' checked' : '') + '><span class="box"></span><span>プライベート表示</span></label>'
+        + '<span class="tier-note">ON にすると指紋認証を求めます。成功したときだけ、プライベートのノートとマップのピンを表示します。アプリを開いたとき・画面を離れたときはいつも OFF です。</span></div>'
+        + '<div class="field"><label>指紋認証（このスマホ）</label><div class="kv"><span>指紋認証</span><b>' + (getStoredCredentialId() ? '登録済み' : '未登録') + '</b></div>'
+        + '<div class="row"><button class="btn small" type="button" id="st-bio-reg">' + (getStoredCredentialId() ? '指紋認証を再登録' : '指紋認証を登録') + '</button>'
+        + (getStoredCredentialId() ? '<button class="btn small" type="button" id="st-bio-reset">この端末の指紋認証を解除</button>' : '') + '</div>'
+        + '<span class="tier-note">指紋の登録はこのスマホの中にだけ保存され、ほかの端末には同期されません。</span></div>'
+      : '<div class="field"><label>プライベートの表示</label><div class="kv"><span>プライベート表示</span><b>🔒 スマホ専用（PCでは閲覧不可）</b></div>'
+        + '<span class="tier-note">プライベートのノートとピンは、スマホで指紋認証したときだけ見られます。PC では表示できません。</span></div>')
     + '<div class="field"><label>新しいノートの保存先（デフォルト）</label><div class="seg" id="def-tier">'
     + '<button type="button" data-t="drive" class="' + (state.settings.defaultTier === 'drive' ? 'active drive' : '') + '">☁️ 通常（Googleドライブ）</button>'
     + '<button type="button" data-t="private" class="' + (state.settings.defaultTier === 'private' ? 'active private' : '') + '">🔒 プライベート（暗号化）</button></div>'
-    + '<span class="tier-note">初期値はプライベートです。ノートごとにあとから変更できます。</span></div></div>'
+    + '<span class="tier-note">' + (PHONE ? '初期値はプライベートです。ノートごとにあとから変更できます。' : 'PC では新しいノートは通常（Googleドライブ）で作ります。プライベートのノートはスマホでだけ見られます。') + '</span></div></div>'
 
     + '<div class="panel"><h2>🔐 暗号化とロック</h2>'
     + '<div class="kv"><span>方式</span><b>' + (vault.mode === 'passphrase' ? '合言葉（PBKDF2 → AES-GCM 256）' : 'この端末の鍵（AES-GCM 256）') + '</b></div>'
@@ -1937,7 +2011,7 @@ function renderSettings() {
     + '<textarea class="input" id="st-fbcfg" rows="5" placeholder="Firebase コンソールの firebaseConfig（{ apiKey: ..., projectId: ... }）を貼りつけ">' + (fbOk ? esc(JSON.stringify(fbCfg, null, 2)) : '') + '</textarea>'
     + '<h3>Google ドライブの OAuth クライアント ID</h3>'
     + '<input class="input" id="st-driveid" placeholder="xxxxxxxx.apps.googleusercontent.com" value="' + (drOk ? esc(drId) : '') + '">'
-    + '<div class="row"><button class="btn small primary" type="button" id="st-savecfg">設定を保存</button><button class="btn small" type="button" id="st-clearcfg">設定を消してローカルモードにもどす</button></div>'
+    + '<div class="row"><button class="btn small primary" type="button" id="st-savecfg">設定を保存</button><button class="btn small" type="button" id="st-clearcfg">貼りつけた設定を消して組み込みの設定にもどす</button></div>'
     + '<p class="small">手順は <a href="docs/SETUP.md" target="_blank" rel="noopener">docs/SETUP.md</a> を見てください。貼りつけた設定はこの端末の中にだけ保存されます。</p>'
     + '</div>'
 
@@ -1961,7 +2035,7 @@ function renderSettings() {
     + '<div class="field"><label>カテゴリー分類</label><div class="cat-modes" id="st-enex-catmode">'
     + [['filename', 'ファイル名をカテゴリーにする'], ['custom', 'カテゴリーを指定する'], ['none', '未分類のまま']].map(([v, l]) => '<label class="row small"><input type="radio" name="enex-catmode" value="' + v + '"' + (enexCatMode === v ? ' checked' : '') + '> ' + l + '</label>').join('')
     + '</div>'
-    + '<div class="row" id="st-enex-catcustom"' + (enexCatMode === 'custom' ? '' : ' style="display:none"') + '><input class="input" id="st-enex-catname" list="st-enex-catlist" placeholder="カテゴリー名（例：仕事）" value="' + esc(enexCatCustom) + '"><datalist id="st-enex-catlist">' + selectableCategories(state.notes, state.showPrivate && vault.unlocked, getCustomCategories()).map((c) => '<option value="' + esc(c) + '"></option>').join('') + '</datalist></div>'
+    + '<div class="row" id="st-enex-catcustom"' + (enexCatMode === 'custom' ? '' : ' style="display:none"') + '><input class="input" id="st-enex-catname" list="st-enex-catlist" placeholder="カテゴリー名（例：仕事）" value="' + esc(enexCatCustom) + '"><datalist id="st-enex-catlist">' + selectableCategories(state.notes, privateVisible(), getCustomCategories()).map((c) => '<option value="' + esc(c) + '"></option>').join('') + '</datalist></div>'
     + '<span class="tier-note">Evernote はノートブックごとに1つの .enex ファイルで書き出すので、初期値ではファイル名（例：仕事.enex → 「仕事」）をカテゴリーにします。Evernote のタグはそのままタグとして残ります。</span></div>'
     + '<div class="row"><label class="btn small primary">📂 .enex ファイルをえらぶ<input type="file" accept=".enex,application/xml,text/xml" multiple hidden id="st-enex"></label></div>'
     + '<div class="enex-progress hidden" id="st-enex-progress"><div class="bar"><div class="fill" id="st-enex-fill"></div></div><div class="small" id="st-enex-msg"></div></div>'
@@ -1983,6 +2057,21 @@ function renderSettings() {
     + '</div>';
 
   $$('.show-private', el).forEach((cb) => cb.addEventListener('change', () => setShowPrivate(cb.checked)));
+  $('#st-bio-reg', el)?.addEventListener('click', async () => {
+    if (!PHONE) { toast(PC_ONLY_MSG); return; }
+    toast('指紋認証を登録します。指紋センサーに触れてください');
+    const r = await registerBiometric();
+    if (r.ok) { state.showPrivate = false; privateGate.lock(); toast('指紋認証を登録しました'); }
+    else toast(r.message || '指紋認証を登録できませんでした');
+    syncPrivateToggles(); renderSettings();
+  });
+  $('#st-bio-reset', el)?.addEventListener('click', () => {
+    if (!confirm('この端末の指紋認証の登録を消しますか？次にプライベート表示を ON にするとき、もう一度登録します。')) return;
+    setStoredCredentialId('');
+    state.showPrivate = false; privateGate.lock();
+    syncPrivateToggles(); renderSettings(); renderAll();
+    toast('この端末の指紋認証の登録を消しました');
+  });
   $$('#def-tier button', el).forEach((b) => b.onclick = async () => { state.settings.defaultTier = b.dataset.t; await saveSettings(); renderSettings(); toast('デフォルトの保存先を ' + tierInfo(b.dataset.t).long + ' にしました'); });
   $('#st-lock', el)?.addEventListener('click', () => { if (vault.mode === 'device' && !vault.lockOnStart) { vault.setLockOnStart(true); } lockNow(); });
   $('#st-unlock', el)?.addEventListener('click', showLock);
@@ -2012,7 +2101,7 @@ function renderSettings() {
       setTimeout(() => location.reload(), 800);
     } catch (e) { toast(e.message); }
   });
-  $('#st-clearcfg', el)?.addEventListener('click', () => { if (!confirm('この端末に貼りつけたクラウド設定を消しますか？（ノートは消えません）')) return; setFirebaseConfig(null); setDriveClientId(null); location.reload(); });
+  $('#st-clearcfg', el)?.addEventListener('click', () => { if (!confirm('この端末に貼りつけた Firebase / Google ドライブの設定を消して、アプリに組み込みの設定（Firebase と Google ドライブ）にもどします。ノートは消えません。よろしいですか？')) return; setFirebaseConfig(null); setDriveClientId(null); location.reload(); });
   $('#st-firefox', el)?.addEventListener('change', async (e) => {
     state.settings.openLinksInFirefox = e.target.checked;
     await saveSettings();
@@ -2209,7 +2298,7 @@ async function boot() {
   }
   renderAll();
   setView('notes');
-  if (!vault.unlocked) showLock();
+  if (!vault.unlocked && PHONE) showLock();
 
   // 画像の貼りつけ（Ctrl+V / 長押し→貼り付け）
   document.addEventListener('paste', async (e) => {
@@ -2223,7 +2312,8 @@ async function boot() {
   });
 
   window.addEventListener('beforeunload', () => { if (state.draft) persistDraft(); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { flushSave(); relockPrivateView(); } });
+  window.addEventListener('pagehide', () => relockPrivateView());
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW', e));

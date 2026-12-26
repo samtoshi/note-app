@@ -1,9 +1,11 @@
 // 同期：端末の IndexedDB をいつも正として、クラウド（Firebase / Google ドライブ）と合わせる
-// - プライベート：ノートの中身と添付を端末で暗号化してから Firebase（Storage、なければ Firestore の中）へ
+// - プライベート：ノートの中身と添付を端末で暗号化してから Firestore へ（大きい添付は blobs に分けて保存）
+// - Firebase Storage は設定で enableStorage: true にしたときだけ使い、storage/* のエラーが出たら Firestore に切りかえる
 // - 通常：ノートの JSON と添付を Google ドライブのアプリ専用フォルダへ。Firestore があれば一覧用の情報も置く
 // - 同じノートが両方で変わっていたら、updatedAt が新しいほうを使う
 import { encryptJSON, decryptJSON, encryptBytes, decryptBytes } from './crypto.js';
 import { noteForCloud } from './notes.js';
+import { isStorageError, CHUNK_CHARS } from './blobs.js';
 
 const te = new TextEncoder();
 const td = new TextDecoder();
@@ -83,7 +85,15 @@ export class SyncEngine {
               if (d.deleted) { await this.applyRemote(local, { id, deleted: true, deletedAt: rUpdated, updatedAt: rUpdated, tier: 'private', title: '', body: '', tags: [], attachments: [], type: local?.type || 'memo', createdAt: local?.createdAt || rUpdated }); continue; }
               if (!this.vault.unlocked) continue; // ロック中はあとで
               let env = d.enc || null;
-              if (!env && d.storagePath) env = JSON.parse(td.decode(await cloud.downloadPrivate(d.storagePath)));
+              if (!env && d.chunked && cloud.getNoteEnvChunked) env = await cloud.getNoteEnvChunked(d);
+              if (!env && d.storagePath && (await cloud.storageAvailable())) {
+                try { env = JSON.parse(td.decode(await cloud.downloadPrivate(d.storagePath))); }
+                catch (e) {
+                  if (!isStorageError(e) && e.code !== 'storage/object-not-found') throw e;
+                  cloud.markStorageFailed?.(e);
+                  env = null;
+                }
+              }
               if (!env) continue;
               const note = await decryptJSON(this.vault.requireKey(), env);
               await this.applyRemote(local, { ...note, id, tier: 'private' });
@@ -146,29 +156,44 @@ export class SyncEngine {
       if (!cloud) return; // プライベートは Firebase にだけ置く（ドライブには置かない）
       if (n.deleted) {
         await cloud.putNoteDoc(n.id, { tier: 'private', updatedAt: n.updatedAt, deleted: true });
-        await cloud.deletePrivate('notes/' + n.id + '.enc').catch(() => {});
+        if (await cloud.storageAvailable()) await cloud.deletePrivate('notes/' + n.id + '.enc').catch(() => {});
         await this.db.putNote({ ...n, _dirty: false });
         return;
       }
       if (!this.vault.unlocked) { const e = new Error('locked'); e.code = 'locked'; throw e; }
       const env = await encryptJSON(this.vault.requireKey(), payload, { kind: 'note' });
       const doc = { tier: 'private', updatedAt: n.updatedAt, deleted: false };
+      let inStorage = false;
       if (await cloud.storageAvailable()) {
-        await cloud.uploadPrivate('notes/' + n.id + '.enc', te.encode(JSON.stringify(env)));
-        doc.storagePath = 'notes/' + n.id + '.enc';
-      } else {
-        doc.enc = env;
+        try {
+          await cloud.uploadPrivate('notes/' + n.id + '.enc', te.encode(JSON.stringify(env)));
+          doc.storagePath = 'notes/' + n.id + '.enc';
+          inStorage = true;
+        } catch (e) {
+          if (!isStorageError(e)) throw e;
+          cloud.markStorageFailed?.(e); // Storage がだめなら Firestore に置く
+        }
       }
+      const big = !inStorage && JSON.stringify(env).length > CHUNK_CHARS;
+      if (!inStorage && !big) doc.enc = env;
       for (const a of n.attachments || []) {
         const att = await this.db.getAttachment(a.id);
         if (!att || att._syncedPrivate) continue;
         const bytes = new Uint8Array(await att.blob.arrayBuffer());
         const aenv = await encryptBytes(this.vault.requireKey(), bytes, { kind: 'attachment', mime: att.mime || 'image/jpeg' });
-        if (await cloud.storageAvailable()) await cloud.uploadPrivate('attachments/' + a.id + '.enc', te.encode(JSON.stringify(aenv)));
-        else await cloud.putNoteDoc('att-' + a.id, { tier: 'private', attachment: true, noteId: n.id, updatedAt: n.updatedAt, enc: aenv });
+        let attInStorage = false;
+        if (await cloud.storageAvailable()) {
+          try { await cloud.uploadPrivate('attachments/' + a.id + '.enc', te.encode(JSON.stringify(aenv))); attInStorage = true; }
+          catch (e) {
+            if (!isStorageError(e)) throw e;
+            cloud.markStorageFailed?.(e);
+          }
+        }
+        if (!attInStorage) await this.putAttachmentFirestore(cloud, a.id, n.id, aenv, n.updatedAt);
         await this.db.putAttachment({ ...att, _syncedPrivate: true });
       }
-      await cloud.putNoteDoc(n.id, doc);
+      if (big && cloud.putNoteEnvChunked) await cloud.putNoteEnvChunked(n.id, env, doc);
+      else await cloud.putNoteDoc(n.id, doc);
       // 以前ドライブにあったなら消す
       if (driveOk && remote?.driveFile) await this.drive.deleteFile(remote.driveFile.id).catch(() => {});
     } else {
@@ -196,18 +221,35 @@ export class SyncEngine {
         return;
       }
       // 以前プライベートだったなら消す
-      if (cloud && remote?.doc?.tier === 'private') await cloud.deletePrivate('notes/' + n.id + '.enc').catch(() => {});
+      if (cloud && remote?.doc?.tier === 'private') if (await cloud.storageAvailable()) await cloud.deletePrivate('notes/' + n.id + '.enc').catch(() => {});
     }
     await this.db.putNote({ ...n, _dirty: false });
+  }
+
+  /** 添付を Firestore に置く（大きいものは blobs に分ける） */
+  async putAttachmentFirestore(cloud, attId, noteId, env, updatedAt) {
+    if (cloud.putAttachmentEnv) { await cloud.putAttachmentEnv(attId, noteId, env, updatedAt); return; }
+    await cloud.putNoteDoc('att-' + attId, { tier: 'private', attachment: true, noteId, updatedAt, enc: env });
   }
 
   async pullPrivateAttachments(cloud, note) {
     for (const a of note.attachments || []) {
       if (await this.db.getAttachment(a.id)) continue;
       try {
-        let env;
-        if (await cloud.storageAvailable()) env = JSON.parse(td.decode(await cloud.downloadPrivate('attachments/' + a.id + '.enc')));
+        // まず Firestore（標準の置き場所）。なければ Storage（enableStorage: true のときだけ）
+        let env = null;
+        if (cloud.getAttachmentEnv) env = await cloud.getAttachmentEnv(a.id);
         else { const docs = await cloud.listNotes(); env = docs.find((d) => d.id === 'att-' + a.id)?.enc; }
+        if (!env && (await cloud.storageAvailable())) {
+          try { env = JSON.parse(td.decode(await cloud.downloadPrivate('attachments/' + a.id + '.enc'))); }
+          catch (e) {
+            if (e?.code !== 'storage/object-not-found') {
+              if (!isStorageError(e)) throw e;
+              cloud.markStorageFailed?.(e);
+            }
+            env = null;
+          }
+        }
         if (!env) continue;
         const bytes = await decryptBytes(this.vault.requireKey(), env);
         await this.db.putAttachment({ id: a.id, noteId: note.id, blob: new Blob([bytes], { type: a.mime || env.mime || 'image/jpeg' }), mime: a.mime || 'image/jpeg', name: a.name || '', _syncedPrivate: true });

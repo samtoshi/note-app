@@ -1,8 +1,11 @@
-// Firebase（Google ログイン ＋ Firestore のメタデータ同期 ＋ Storage の暗号化プライベートデータ）
+// Firebase（Google ログイン ＋ Firestore の同期。プライベートの暗号化データも Firestore に置く）
+// - Firebase Storage は標準では使わない（無料プランでは Storage が使えず storage/unknown になるため）
+//   設定に enableStorage: true を書いたときだけ Storage を使い、エラーが出たら Firestore に切りかえる
 // - 設定がないときは何もしない（ローカルモード）
 // - プライベートのノートは、端末で暗号化した入れもの（envelope）だけを送る。中身もタイトルもクラウドでは読めない
 // - 通常（Googleドライブ）のノートは、本文を Google ドライブに置き、Firestore には一覧用の情報だけを置く
 import { getFirebaseConfig, isFirebaseConfigured } from './firebase-config.js';
+import { isStorageEnabled, isStorageError, packEnvelope, unpackEnvelope, chunkDocId } from './blobs.js';
 
 export const SDK_VERSION = '13.0.0';
 const CDN = 'https://www.gstatic.com/firebasejs/' + SDK_VERSION + '/';
@@ -34,7 +37,7 @@ export function loadFirebase() {
     await auth.authStateReady();
     try { await authM.getRedirectResult(auth); } catch (e) { console.warn('redirect login', e); }
     let st = null;
-    if (cfg.storageBucket) {
+    if (isStorageEnabled(cfg)) {
       try { st = await import(CDN + 'firebase-storage.js'); } catch (e) { console.warn('Firebase Storage を読みこめませんでした', e); }
     }
     return { app, auth, authM, fs, db, st, storage: st ? st.getStorage(app) : null };
@@ -99,8 +102,18 @@ export class CloudStore {
     await fb.fs.setDoc(fb.fs.doc(fb.db, 'users', this.uid, 'meta', 'vault'), data);
   }
 
-  // ---- Storage（暗号化ずみのバイト列だけ） ----
-  async storageAvailable() { const fb = await this.ctx(); return !!fb.storage; }
+  // ---- Storage（enableStorage: true のときだけ。暗号化ずみのバイト列だけ） ----
+  async storageAvailable() {
+    if (this.storageFailed) return false;
+    const fb = await this.ctx();
+    return !!fb.storage;
+  }
+
+  /** Storage でエラーが出たら、このあとは Firestore だけを使う */
+  markStorageFailed(e) {
+    this.storageFailed = true;
+    console.warn('Firebase Storage が使えないため、プライベートのデータは Firestore に保存します', e?.code || e?.message || e);
+  }
 
   async uploadPrivate(path, bytes) {
     const fb = await this.ctx();
@@ -119,8 +132,85 @@ export class CloudStore {
 
   async deletePrivate(path) {
     const fb = await this.ctx();
-    if (!fb.storage) return;
+    if (!fb.storage || this.storageFailed) return;
     try { await fb.st.deleteObject(fb.st.ref(fb.storage, 'users/' + this.uid + '/' + path)); }
-    catch (e) { if (e.code !== 'storage/object-not-found') throw e; }
+    catch (e) {
+      if (e.code === 'storage/object-not-found') return;
+      if (isStorageError(e)) { this.markStorageFailed(e); return; }
+      throw e;
+    }
+  }
+
+  // ---- Firestore のブロブ（大きい暗号化データは users/{uid}/blobs に分けて置く） ----
+  async writeChunks(key, chunks, oldCount = 0) {
+    const fb = await this.ctx();
+    for (const c of chunks) {
+      await fb.fs.setDoc(fb.fs.doc(fb.db, 'users', this.uid, 'blobs', c.id), { data: c.data, i: c.i, total: c.total, blobKey: key, updatedAt: Date.now() });
+    }
+    for (let i = chunks.length; i < oldCount; i++) {
+      try { await fb.fs.deleteDoc(fb.fs.doc(fb.db, 'users', this.uid, 'blobs', chunkDocId(key, i))); } catch { /* なければよい */ }
+    }
+  }
+
+  async readChunks(key, count) {
+    const fb = await this.ctx();
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      const s = await fb.fs.getDoc(fb.fs.doc(fb.db, 'users', this.uid, 'blobs', chunkDocId(key, i)));
+      if (s.exists()) out.push(s.data());
+    }
+    return out;
+  }
+
+  async deleteChunks(key, count) {
+    const fb = await this.ctx();
+    for (let i = 0; i < count; i++) {
+      try { await fb.fs.deleteDoc(fb.fs.doc(fb.db, 'users', this.uid, 'blobs', chunkDocId(key, i))); } catch { /* なければよい */ }
+    }
+  }
+
+  /**
+   * プライベートの添付（暗号化 envelope）を Firestore に保存する。
+   * 置き場所はこれまでと同じ users/{uid}/notes/att-{id}。大きいときは blobs に分ける。
+   */
+  async putAttachmentEnv(attId, noteId, env, updatedAt) {
+    const fb = await this.ctx();
+    const ref = fb.fs.doc(fb.db, 'users', this.uid, 'notes', 'att-' + attId);
+    const prev = await fb.fs.getDoc(ref);
+    const oldCount = prev.exists() && prev.data().chunked ? Number(prev.data().chunks || 0) : 0;
+    const key = 'att-' + String(attId).replace(/[^A-Za-z0-9_-]/g, '_');
+    const { meta, chunks } = packEnvelope(key, env);
+    await this.writeChunks(key, chunks, oldCount);
+    const doc = { tier: 'private', attachment: true, noteId, updatedAt, ...meta };
+    if (!meta.enc) doc.enc = fb.fs.deleteField();
+    await fb.fs.setDoc(ref, doc, { merge: true });
+  }
+
+  /** Firestore から添付の envelope を読む。なければ null */
+  async getAttachmentEnv(attId, docs) {
+    const list = docs || await this.listNotes();
+    const d = list.find((x) => x.id === 'att-' + attId);
+    if (!d) return null;
+    if (d.enc) return d.enc;
+    if (d.chunked) return unpackEnvelope(d, await this.readChunks(d.blobKey || ('att-' + attId), Number(d.chunks || 0)));
+    return null;
+  }
+
+  /** プライベートのノート本体が大きすぎて Firestore の1ドキュメントに入らないとき、blobs に分けて保存する */
+  async putNoteEnvChunked(noteId, env, baseDoc) {
+    const fb = await this.ctx();
+    const ref = fb.fs.doc(fb.db, 'users', this.uid, 'notes', noteId);
+    const prev = await fb.fs.getDoc(ref);
+    const oldCount = prev.exists() && prev.data().chunked ? Number(prev.data().chunks || 0) : 0;
+    const key = 'note-' + String(noteId).replace(/[^A-Za-z0-9_-]/g, '_');
+    const { meta, chunks } = packEnvelope(key, env);
+    if (!chunks.length) { await fb.fs.setDoc(ref, { ...baseDoc, enc: env, chunked: false }); return; }
+    await this.writeChunks(key, chunks, oldCount);
+    await fb.fs.setDoc(ref, { ...baseDoc, ...meta, enc: fb.fs.deleteField() });
+  }
+
+  async getNoteEnvChunked(d) {
+    if (!d?.chunked) return null;
+    return unpackEnvelope(d, await this.readChunks(d.blobKey || ('note-' + d.id), Number(d.chunks || 0)));
   }
 }
