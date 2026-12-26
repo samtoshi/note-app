@@ -1,20 +1,21 @@
 // Firebase と Google ドライブの設定
-// - 初期状態は "YOUR_..." のまま → アプリは「ローカルモード（この端末に保存）」で動きます
+// - 正式稼働用の Firebase プロジェクト note-app-957fb と Google ドライブのクライアント ID を組み込み済み
+//   → どの端末でも https://samtoshi.github.io/note-app/ を開いてすぐ Google ログイン・同期できます
 // - 設定のしかたは docs/SETUP.md を見てください
 // - 設定画面から貼りつけた値は、この端末の中（localStorage）にだけ保存され、こちらの値より優先されます
 // ※ Firebase の Web 設定値は公開されても大丈夫な設計です（守りはセキュリティルールで行います）
 
 export const firebaseConfig = {
-  apiKey: 'YOUR_API_KEY',
-  authDomain: 'YOUR_PROJECT.firebaseapp.com',
-  projectId: 'YOUR_PROJECT_ID',
-  storageBucket: 'YOUR_PROJECT.firebasestorage.app',
-  messagingSenderId: 'YOUR_SENDER_ID',
-  appId: 'YOUR_APP_ID',
+  apiKey: 'AIzaSyAAqZFgBYezi6iHoEUTHZ2RxMbxxcfxfkU',
+  authDomain: 'note-app-957fb.firebaseapp.com',
+  projectId: 'note-app-957fb',
+  storageBucket: 'note-app-957fb.firebasestorage.app',
+  messagingSenderId: '550747588301',
+  appId: '1:550747588301:web:ac8939592fc0eda5958b84',
 };
 
 // Google ドライブ連携（Google Identity Services）の OAuth クライアント ID
-export const googleDriveClientId = 'YOUR_GOOGLE_DRIVE_CLIENT_ID';
+export const googleDriveClientId = '550747588301-def2bshbu0vm57gdrlf5k3fjij41f62v.apps.googleusercontent.com';
 
 export const LS_FIREBASE = 'note-app:firebase-config';
 export const LS_DRIVE = 'note-app:gdrive-client-id';
