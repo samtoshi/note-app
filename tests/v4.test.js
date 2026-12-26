@@ -74,22 +74,22 @@ async function withEnv(fn, { storage = memStorage(), drive = fakeDrive() } = {})
   }
 }
 
-test('ドライブ：フォルダ名の初期値は アプリDATA / note-app、保存先の表示', async () => {
+test('ドライブ：フォルダ名の初期値は AppData / note-app、保存先の表示', async () => {
   await withEnv(async (_d, st) => {
-    assert.deepEqual(getDriveFolderNames(st), { parentFolderName: 'アプリDATA', appFolderName: 'note-app' });
-    assert.equal(driveFolderPath(getDriveFolderNames(st)), 'マイドライブ / アプリDATA / note-app');
-    setDriveFolderNames({ parentFolderName: 'アプリDATA', appFolderName: 'メモ' }, st);
-    assert.equal(driveFolderPath(getDriveFolderNames(st)), 'マイドライブ / アプリDATA / メモ');
+    assert.deepEqual(getDriveFolderNames(st), { parentFolderName: 'AppData', appFolderName: 'note-app' });
+    assert.equal(driveFolderPath(getDriveFolderNames(st)), 'マイドライブ / AppData / note-app');
+    setDriveFolderNames({ parentFolderName: 'AppData', appFolderName: 'メモ' }, st);
+    assert.equal(driveFolderPath(getDriveFolderNames(st)), 'マイドライブ / AppData / メモ');
     setDriveFolderNames({ parentFolderName: '', appFolderName: '' }, st);
-    assert.deepEqual(getDriveFolderNames(st), { parentFolderName: 'アプリDATA', appFolderName: 'note-app' });
+    assert.deepEqual(getDriveFolderNames(st), { parentFolderName: 'AppData', appFolderName: 'note-app' });
   });
 });
 
-test('ドライブ：ensureFolder は root に アプリDATA を作り、その中に note-app を作る', async () => {
+test('ドライブ：ensureFolder は root に AppData を作り、その中に note-app を作る', async () => {
   await withEnv(async (fd) => {
     const d = driveClient();
     const id = await d.ensureFolder();
-    const parent = [...fd.files.values()].find((f) => f.name === 'アプリDATA');
+    const parent = [...fd.files.values()].find((f) => f.name === 'AppData');
     const child = fd.files.get(id);
     assert.ok(parent, '親フォルダができる');
     assert.deepEqual(parent.parents, ['root']);
@@ -101,13 +101,13 @@ test('ドライブ：ensureFolder は root に アプリDATA を作り、その�
     assert.equal(await d.ensureFolder(), id);
     assert.equal(fd.calls.length, n);
     // 親フォルダの検索は 'root' in parents つき
-    assert.ok(fd.calls.some((c) => new URL(c.url).searchParams.get('q') || ''.includes("'root' in parents") && new URL(c.url).searchParams.get('q') || ''.includes("name='アプリDATA'")));
+    assert.ok(fd.calls.some((c) => new URL(c.url).searchParams.get('q') || ''.includes("'root' in parents") && new URL(c.url).searchParams.get('q') || ''.includes("name='AppData'")));
   });
 });
 
-test('ドライブ：すでにある アプリDATA / note-app は作り直さず使う', async () => {
+test('ドライブ：すでにある AppData / note-app は作り直さず使う', async () => {
   const fd = fakeDrive();
-  const p = fd.add({ name: 'アプリDATA', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] });
+  const p = fd.add({ name: 'AppData', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] });
   const c = fd.add({ name: 'note-app', mimeType: 'application/vnd.google-apps.folder', parents: [p] });
   await withEnv(async () => {
     const d = driveClient();
@@ -220,4 +220,19 @@ test('enex：Evernote のタグはタグとして残る', async () => {
   const note = createNote({ title: notes[0].title, tags: notes[0].tags, category: resolveImportCategory('仕事.enex') });
   assert.equal(note.category, '仕事');
   assert.deepEqual(note.tags, ['会議', '資料']);
+});
+
+test('ドライブ：v4 の「アプリDATA / note-app」にあるファイルは AppData / note-app へ移す', async () => {
+  const fd = fakeDrive();
+  const prev = fd.add({ name: 'アプリDATA', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] });
+  const prevApp = fd.add({ name: 'note-app', mimeType: 'application/vnd.google-apps.folder', parents: [prev] });
+  fd.add({ name: 'note-v4.json', mimeType: 'application/json', parents: [prevApp] });
+  await withEnv(async () => {
+    const d = driveClient();
+    const id = await d.ensureFolder();
+    const parent = fd.files.get(fd.files.get(id).parents[0]);
+    assert.equal(parent.name, 'AppData');
+    const f = [...fd.files.values()].find((x) => x.name === 'note-v4.json');
+    assert.deepEqual(f.parents, [id]);
+  }, { drive: fd });
 });

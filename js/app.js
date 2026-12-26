@@ -1925,7 +1925,7 @@ function renderSettings() {
     + '<div class="field"><label for="st-driveparent">親フォルダ（ほかのアプリと共通）</label><input id="st-driveparent" value="' + esc(getDriveFolderNames().parentFolderName) + '"></div>'
     + '<div class="field"><label for="st-driveapp">このアプリのフォルダ</label><input id="st-driveapp" value="' + esc(getDriveFolderNames().appFolderName) + '"></div></div>'
     + '<div class="row"><button class="btn small" type="button" id="st-drivefolder-save">フォルダ名を保存</button></div>'
-    + '<p class="small muted">通常（Googleドライブ）のノートは、マイドライブの親フォルダの中にある、このアプリ用のフォルダに保存します。前の保存先「ノートアプリ (note-app)」に保存したファイルは、次に同期したときに新しいフォルダへ移します。</p></details>'
+    + '<p class="small muted">通常（Googleドライブ）のノートは、マイドライブの親フォルダの中にある、このアプリ用のフォルダに保存します。前の保存先（「ノートアプリ (note-app)」や「アプリDATA / note-app」）に保存したファイルは、次に同期したときに新しいフォルダへ移します。</p></details>'
     + '<div class="kv"><span>同期の状態</span><b id="sync-state">' + esc(state.syncMsg || (fbOk || drOk ? '待機中' : 'ローカルモード（この端末に保存）')) + '</b></div>'
     + '<div class="row">'
     + (fbOk ? (state.user ? '<button class="btn small" type="button" id="st-signout">ログアウト</button>' : '<button class="btn small primary" type="button" id="st-signin">Google でログイン</button>') : '')
