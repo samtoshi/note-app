@@ -166,6 +166,20 @@ export function filterNotes(notes, filters = {}) {
   });
 }
 
+/**
+ * プライベート表示のチェックが OFF のときは、プライベートのノートを取り除く（一覧・検索・マップ・件数の共通ルール）
+ */
+export function applyPrivateVisibility(notes, showPrivate = false) {
+  if (showPrivate) return [...(notes || [])];
+  return (notes || []).filter((n) => n.tier !== 'private');
+}
+
+/** プライベート表示 OFF のときに隠れるプライベートのノートがあるか */
+export function countHiddenPrivate(notes, showPrivate = false) {
+  if (showPrivate) return 0;
+  return (notes || []).filter((n) => n.tier === 'private').length;
+}
+
 /** ピンどめ → 更新が新しい順 */
 export function sortNotes(notes) {
   return [...notes].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || 0) - (a.updatedAt || 0));

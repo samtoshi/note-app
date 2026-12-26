@@ -2,7 +2,7 @@
 import { NoteDB } from './db.js';
 import {
   NOTE_TYPES, TIERS, DEFAULT_SETTINGS, createNote, updateNote, softDelete, filterNotes, sortNotes, allTags,
-  displayTitle, parseTags, typeInfo, tierInfo, formatYen, formatDate, newId, countBy,
+  displayTitle, parseTags, typeInfo, applyPrivateVisibility, tierInfo, formatYen, formatDate, newId, countBy,
 } from './notes.js';
 import { Vault } from './vault.js';
 import { isProtectedBackup } from './crypto.js';
@@ -20,6 +20,7 @@ import {
   getDriveClientId, setDriveClientId, isDriveConfigured,
 } from './firebase-config.js';
 import { SyncEngine } from './sync.js';
+import { Dictation, isSpeechSupported, insertText } from './voice.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -56,6 +57,7 @@ const state = {
   here: null,
   leafletPromise: null,
   locked: false,
+  showPrivate: false,   // プライベート表示のチェック（起動時はいつも OFF。保存しない）
 };
 
 let sync = null;
@@ -92,8 +94,13 @@ function tierBadge(tier) {
   return '<span class="badge ' + t.id + '">' + t.emoji + ' ' + esc(t.label) + '</span>';
 }
 
+/** 表示してよいノート（プライベート表示 OFF ならプライベートを除く） */
+function shownNotes() {
+  return applyPrivateVisibility(state.notes, state.showPrivate && vault.unlocked);
+}
+
 function visibleNotes() {
-  return sortNotes(filterNotes(state.notes, {
+  return sortNotes(filterNotes(shownNotes(), {
     query: state.query, type: state.type, tier: state.tier, genre: state.genre, tag: state.tag, onlyDeleted: state.trash,
   }));
 }
@@ -241,7 +248,15 @@ async function restoreCurrent() {
   toast('もとにもどしました');
 }
 
+function noticePrivateHidden(note) {
+  if (note && note.tier === 'private' && !note.deleted && !draftIsEmpty(note) && !(state.showPrivate && vault.unlocked)) {
+    toast('🔒 プライベートに保存しました（表示するには右の「プライベート表示」をON）');
+  }
+}
+
 function closeDetail() {
+  noticePrivateHidden(state.draft);
+  stopEditorDictation();
   state.draft = null; state.selectedId = null; state.isNew = false;
   $('.main').classList.remove('show-detail');
   renderDetail(); renderList();
@@ -254,13 +269,16 @@ function renderShell() {
   <div class="app">
     <header class="topbar">
       <div class="brand"><img src="icons/icon-192.png" alt=""><span>ノート</span></div>
-      <div class="searchbox">
+      <div class="searchbox top-search">
         <span class="ico">🔍</span>
         <input id="search" type="search" placeholder="検索（タイトル・本文・タグ・店名・場所）" autocomplete="off" enterkeyhint="search">
         <button class="clear hidden" id="search-clear" type="button" aria-label="検索をクリア">✕</button>
       </div>
       <div class="top-actions">
         <span class="mode-chip" id="mode-chip">ローカルモード</span>
+        <label class="priv-toggle" id="priv-toggle-top" title="チェックを入れるとプライベートのノートとピンを表示します">
+          <input type="checkbox" class="show-private"><span class="box"></span><span>プライベート表示</span>
+        </label>
         <button class="btn icon" id="lock-btn" type="button" title="プライベートをロック">🔓</button>
         <button class="btn icon" id="settings-btn" type="button" title="設定">⚙️</button>
       </div>
@@ -287,27 +305,64 @@ function renderShell() {
       </section>
       <section class="settingspane" id="settingspane"></section>
     </div>
-    <nav class="bottomnav" id="bottomnav">
-      <button type="button" data-nav="notes"><span class="e">🗒️</span>ノート</button>
-      <button type="button" data-nav="map"><span class="e">🗺️</span>マップ</button>
-      <button type="button" class="plus" data-nav="new"><span class="e">＋</span>作成</button>
-      <button type="button" data-nav="receipt"><span class="e">🧾</span>レシート</button>
-      <button type="button" data-nav="settings"><span class="e">⚙️</span>設定</button>
-    </nav>
+    <div class="dock" id="dock">
+      <div class="dock-row dock-search">
+        <div class="searchbox">
+          <span class="ico">🔍</span>
+          <input id="search-m" type="search" placeholder="検索" autocomplete="off" enterkeyhint="search">
+          <button class="clear hidden" id="search-m-clear" type="button" aria-label="検索をクリア">✕</button>
+        </div>
+        <label class="priv-toggle" id="priv-toggle-bottom" title="チェックを入れるとプライベートのノートとピンを表示します">
+          <input type="checkbox" class="show-private"><span class="box"></span><span>プライベート表示</span>
+        </label>
+      </div>
+      <div class="dock-row dock-actions">
+        <button type="button" class="dock-btn" data-dock="memo"><span class="e">＋</span>メモ</button>
+        <button type="button" class="dock-btn mic" data-dock="voice"><span class="e">🎙️</span>音声</button>
+        <button type="button" class="dock-btn" data-dock="receipt"><span class="e">🧾</span>レシート</button>
+        <button type="button" class="dock-btn" data-dock="bookmark"><span class="e">🔖</span>URL</button>
+        <button type="button" class="dock-btn" data-dock="map"><span class="e">🗺️</span>マップ</button>
+      </div>
+      <nav class="bottomnav" id="bottomnav">
+        <button type="button" data-nav="notes"><span class="e">🗒️</span>ノート</button>
+        <button type="button" data-nav="map"><span class="e">🗺️</span>マップ</button>
+        <button type="button" class="plus" data-nav="new"><span class="e">＋</span>作成</button>
+        <button type="button" data-nav="receipt"><span class="e">🧾</span>レシート</button>
+        <button type="button" data-nav="settings"><span class="e">⚙️</span>設定</button>
+      </nav>
+    </div>
     <button class="fab" id="fab" type="button" aria-label="新しいノート">＋</button>
   </div>`;
   bindShell();
 }
 
+function setQuery(v, source) {
+  state.query = v;
+  for (const id of ['#search', '#search-m']) {
+    const el = $(id);
+    if (el && el !== source && el.value !== v) el.value = v;
+  }
+  $('#search-clear')?.classList.toggle('hidden', !v);
+  $('#search-m-clear')?.classList.toggle('hidden', !v);
+  if (state.view !== 'notes' && v) setView('notes');
+  renderList();
+}
+
 function bindShell() {
-  const s = $('#search');
-  s.addEventListener('input', () => {
-    state.query = s.value;
-    $('#search-clear').classList.toggle('hidden', !s.value);
-    if (state.view !== 'notes' && s.value) setView('notes');
-    renderList();
+  for (const [id, cid] of [['#search', '#search-clear'], ['#search-m', '#search-m-clear']]) {
+    const s = $(id);
+    s.addEventListener('input', () => setQuery(s.value, s));
+    $(cid).onclick = () => { setQuery('', null); s.focus(); };
+  }
+  $$('.show-private').forEach((cb) => cb.addEventListener('change', () => setShowPrivate(cb.checked)));
+  $$('[data-dock]').forEach((b) => b.onclick = () => {
+    const a = b.dataset.dock;
+    if (a === 'memo') newNote('memo');
+    else if (a === 'voice') startVoiceMemo();
+    else if (a === 'receipt') startReceipt();
+    else if (a === 'bookmark') showBookmarkDialog();
+    else if (a === 'map') setView(state.view === 'map' ? 'notes' : 'map');
   });
-  $('#search-clear').onclick = () => { s.value = ''; state.query = ''; $('#search-clear').classList.add('hidden'); renderList(); s.focus(); };
   $('#settings-btn').onclick = () => setView('settings');
   $('#lock-btn').onclick = () => { if (vault.unlocked && vault.mode === 'passphrase') { lockNow(); } else if (!vault.unlocked) showLock(); else setView('settings'); };
   $('#fab').onclick = () => showCreateMenu();
@@ -325,6 +380,7 @@ function bindShell() {
 }
 
 function renderAll() {
+  syncPrivateToggles();
   renderSidebar(); renderFilters(); renderList(); renderDetail(); renderModeChip();
   if (state.view === 'settings') renderSettings();
   if (state.view === 'map') { renderGenreBar(); drawSavedPins(); }
@@ -339,6 +395,7 @@ function setView(v) {
   $$('#bottomnav button').forEach((b) => b.classList.toggle('active', b.dataset.nav === v));
   if (v === 'map') initMap().then(() => { renderGenreBar(); drawSavedPins(); setTimeout(() => state.map?.invalidateSize(), 100); });
   if (v === 'settings') renderSettings();
+  syncPrivateToggles();
   renderSidebar();
 }
 
@@ -359,18 +416,21 @@ function renderModeChip() {
 function renderSidebar() {
   const el = $('#sidebar');
   if (!el) return;
-  const live = state.notes.filter((n) => !n.deleted);
-  const tc = countBy(state.notes, 'type');
+  const shown = shownNotes();
+  const live = shown.filter((n) => !n.deleted);
+  const tc = countBy(shown, 'type');
+  const privOn = state.showPrivate && vault.unlocked;
   const pc = live.filter((n) => n.tier === 'private').length;
   const dc = live.filter((n) => n.tier === 'drive').length;
-  const trashN = state.notes.filter((n) => n.deleted).length;
-  const tags = allTags(state.notes).slice(0, 30);
-  const gc = genreCounts(state.notes);
+  const trashN = shown.filter((n) => n.deleted).length;
+  const tags = allTags(shown).slice(0, 30);
+  const gc = genreCounts(shown);
   const item = (label, count, active, attrs) => '<button type="button" class="side-item' + (active ? ' active' : '') + '" ' + attrs + '>' + label + (count != null ? '<span class="count">' + count + '</span>' : '') + '</button>';
   const notesView = state.view === 'notes';
   el.innerHTML = `
     <div class="side-new">
       <button class="btn primary block" type="button" data-new="memo">＋ 新しいノート</button>
+      <button class="btn block mic-side" type="button" data-new="voice">🎙️ 音声でメモ</button>
       <div class="row" style="gap:6px">
         <button class="btn small" type="button" data-new="receipt" style="flex:1">🧾 レシート撮影</button>
         <button class="btn small" type="button" data-new="bookmark" style="flex:1">🔖 URL</button>
@@ -384,8 +444,8 @@ function renderSidebar() {
       ${NOTE_TYPES.map((t) => item(t.emoji + ' ' + t.label, tc[t.id] || 0, notesView && !state.trash && state.type === t.id, 'data-type="' + t.id + '"')).join('')}
     </div>
     <div class="side-section"><div class="side-title">保存先</div>
-      ${item('🔒 プライベート', pc, notesView && state.tier === 'private', 'data-tier="private"')}
       ${item('☁️ Googleドライブ', dc, notesView && state.tier === 'drive', 'data-tier="drive"')}
+      ${privOn ? item('🔒 プライベート', pc, notesView && state.tier === 'private', 'data-tier="private"') : ''}
     </div>
     <div class="side-section"><div class="side-title">マップのジャンル</div>
       ${genres().map((g) => item(g.emoji + ' ' + esc(g.label), gc[g.id] || 0, notesView && state.genre === g.id, 'data-genre="' + g.id + '"')).join('')}
@@ -395,7 +455,7 @@ function renderSidebar() {
       ${item('🗑️ ゴミ箱', trashN, notesView && state.trash, 'data-filter="trash"')}
       ${item('⚙️ 設定', null, state.view === 'settings', 'data-view="settings"')}
     </div>`;
-  $$('[data-new]', el).forEach((b) => b.onclick = () => { const t = b.dataset.new; if (t === 'receipt') startReceipt(); else if (t === 'bookmark') showBookmarkDialog(); else newNote('memo'); });
+  $$('[data-new]', el).forEach((b) => b.onclick = () => { const t = b.dataset.new; if (t === 'voice') startVoiceMemo(); else if (t === 'receipt') startReceipt(); else if (t === 'bookmark') showBookmarkDialog(); else newNote('memo'); });
   $$('[data-view]', el).forEach((b) => b.onclick = () => setView(b.dataset.view));
   $$('[data-type]', el).forEach((b) => b.onclick = () => { state.trash = false; state.type = state.type === b.dataset.type ? 'all' : b.dataset.type; setView('notes'); renderAll(); });
   $$('[data-tier]', el).forEach((b) => b.onclick = () => { state.trash = false; state.tier = state.tier === b.dataset.tier ? 'all' : b.dataset.tier; setView('notes'); renderAll(); });
@@ -415,8 +475,8 @@ function renderFilters() {
   el.innerHTML = [
     chip('すべて', state.type === 'all' && state.tier === 'all' && !state.tag && state.genre === 'all', 'data-f="reset"'),
     ...NOTE_TYPES.map((t) => chip(t.emoji + ' ' + t.label, state.type === t.id, 'data-type="' + t.id + '"')),
-    chip('🔒 プライベート', state.tier === 'private', 'data-tier="private"', 'private'),
     chip('☁️ Googleドライブ', state.tier === 'drive', 'data-tier="drive"', 'drive'),
+    (state.showPrivate && vault.unlocked) ? chip('🔒 プライベート', state.tier === 'private', 'data-tier="private"', 'private') : '',
     state.tag ? chip('# ' + esc(state.tag) + ' ✕', true, 'data-f="tag"') : '',
     state.genre !== 'all' ? chip(ginfo(state.genre).emoji + ' ' + esc(ginfo(state.genre).label) + ' ✕', true, 'data-f="genre"') : '',
   ].join('');
@@ -439,10 +499,8 @@ async function renderList() {
   const el = $('#notelist');
   if (!el) return;
   const seq = ++listRenderSeq;
-  const lockedPrivate = !vault.unlocked;
   let list = visibleNotes();
-  const hiddenCount = lockedPrivate ? list.filter((n) => n.tier === 'private').length : 0;
-  if (lockedPrivate) list = list.filter((n) => n.tier !== 'private');
+  const hiddenCount = 0;
   const title = state.trash ? 'ゴミ箱' : state.query ? '「' + state.query + '」の検索結果' : 'ノート';
   $('#list-title').textContent = title;
   $('#list-count').textContent = list.length + '件';
@@ -497,8 +555,8 @@ async function renderDetail() {
         ${NOTE_TYPES.map((t) => '<option value="' + t.id + '"' + (d.type === t.id ? ' selected' : '') + '>' + t.emoji + ' ' + t.label + '</option>').join('')}
       </select>
       <div class="seg" role="group" aria-label="保存先">
+        <button type="button" data-tier-set="drive" class="${d.tier === 'drive' ? 'active drive' : ''}">☁️ 通常（Googleドライブ）</button>
         <button type="button" data-tier-set="private" class="${d.tier === 'private' ? 'active private' : ''}">🔒 プライベート</button>
-        <button type="button" data-tier-set="drive" class="${d.tier === 'drive' ? 'active drive' : ''}">☁️ Googleドライブ</button>
       </div>
       <span class="spacer"></span>
       <span class="saved-state">${state.isNew ? '新しいノート' : '保存ずみ'}</span>
@@ -528,11 +586,13 @@ async function renderDetail() {
           <div class="field" style="margin:4px 0"><label>店名・支払先</label><input id="f-r-vendor" value="${esc(rc.vendor || '')}"></div>
         </div>` : ''}
       <textarea class="body-input" id="f-body" placeholder="${d.type === 'receipt' ? 'メモ（用途など）' : '本文'}">${esc(d.body)}</textarea>
+      <div class="voice-status hidden" id="voice-status" aria-live="polite"><span class="rec-dot"></span><span class="voice-label">聞いています…</span><span class="voice-interim" id="voice-interim"></span><button type="button" class="btn small" id="voice-stop">停止</button></div>
       <div class="attachments" id="attachments"></div>
       <div class="field"><label>タグ（カンマや空白で区切る）</label><input id="f-tags" value="${esc((d.tags || []).join(', '))}" placeholder="例：仕事, アイデア"></div>
       <div class="tools">
         <label class="btn small">🖼️ 画像を追加<input type="file" accept="image/*" multiple hidden id="img-input"></label>
         ${d.type === 'receipt' ? '<label class="btn small">🧾 レシートを撮影<input type="file" accept="image/*" capture="environment" hidden id="cam-input"></label>' : '<label class="btn small">📷 カメラで撮影<input type="file" accept="image/*" capture="environment" hidden id="cam-input"></label>'}
+        <button class="btn small mic-btn" type="button" id="mic-btn" aria-pressed="false">🎙️ 音声入力</button>
         <button class="btn small" type="button" id="paste-btn">📋 画像を貼りつけ</button>
         ${d.type !== 'place' ? '<button class="btn small" type="button" id="to-place">📍 場所にする</button>' : ''}
       </div>
@@ -575,6 +635,8 @@ async function renderDetail() {
   bind('#img-input', 'change', (e) => addImageFiles(e.target.files));
   bind('#cam-input', 'change', (e) => addImageFiles(e.target.files));
   bind('#paste-btn', 'click', pasteImageFromClipboard);
+  bind('#mic-btn', 'click', () => toggleEditorDictation());
+  bind('#voice-stop', 'click', () => stopEditorDictation());
   bind('#to-place', 'click', async () => { Object.assign(d, updateNote(d, { type: 'place', place: d.place || { name: d.title }, genre: d.genre || 'other' })); await persistDraft(true); renderDetail(); });
   bind('#pick-on-map', 'click', async () => {
     await flushSave();
@@ -674,8 +736,8 @@ function showCreateMenu() {
 
 function tierSegHtml(current, name = 'tier') {
   return '<div class="seg" data-tierseg="' + name + '">'
-    + '<button type="button" data-t="private" class="' + (current === 'private' ? 'active private' : '') + '">🔒 プライベート</button>'
-    + '<button type="button" data-t="drive" class="' + (current === 'drive' ? 'active drive' : '') + '">☁️ Googleドライブ</button></div>';
+    + '<button type="button" data-t="drive" class="' + (current === 'drive' ? 'active drive' : '') + '">☁️ 通常（Googleドライブ）</button>'
+    + '<button type="button" data-t="private" class="' + (current === 'private' ? 'active private' : '') + '">🔒 プライベート</button></div>';
 }
 function bindTierSeg(root, onChange) {
   const seg = $('[data-tierseg]', root);
@@ -744,7 +806,8 @@ function startReceipt() {
     closeSheet();
     renderAll();
     sync?.schedule();
-    toast('🧾 レシートを保存しました（' + tierInfo(tier).label + '）');
+    if (tier === 'private' && !(state.showPrivate && vault.unlocked)) noticePrivateHidden(note);
+    else toast('🧾 レシートを保存しました（' + tierInfo(tier).label + '）');
   };
 }
 
@@ -786,7 +849,8 @@ function showBookmarkDialog(prefill = {}) {
     await openNote(note.id);
     renderSidebar();
     sync?.schedule();
-    toast('🔖 ブックマークを保存しました');
+    if (note.tier === 'private' && !(state.showPrivate && vault.unlocked)) noticePrivateHidden(note);
+    else toast('🔖 ブックマークを保存しました');
   };
   if (prefill.sharedId) sh.dataset.shared = '1';
 }
@@ -843,7 +907,7 @@ async function initMap() {
   try { L = await loadLeaflet(); } catch (e) { $('#map').innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; return null; }
   const last = (await db.kvGet('mapView', null)) || { lat: 35.6074, lng: 139.6687, zoom: 14 }; // 初期表示：尾山台あたり
   const map = L.map('map', { zoomControl: true }).setView([last.lat, last.lng], last.zoom || 14);
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(map);
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, maxNativeZoom: 16, attribution: 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, and the GIS user community' }).addTo(map);
   state.markers = L.layerGroup().addTo(map);
   map.on('moveend', () => { const c = map.getCenter(); db.kvSet('mapView', { lat: c.lat, lng: c.lng, zoom: map.getZoom() }).catch(() => {}); });
   map.on('click', (e) => onMapClick(e.latlng));
@@ -867,7 +931,7 @@ async function drawSavedPins() {
   const seq = ++pinSeq;
   state.markers.clearLayers();
   const L = globalThis.L;
-  const places = filterPlacesByGenre(state.notes, state.mapGenre).filter((n) => vault.unlocked || n.tier !== 'private');
+  const places = filterPlacesByGenre(shownNotes(), state.mapGenre);
   for (const n of places) {
     const g = ginfo(n.genre);
     const m = L.marker([n.place.lat, n.place.lng], { icon: pinIcon(g), title: displayTitle(n) });
@@ -892,7 +956,7 @@ async function drawSavedPins() {
 function renderGenreBar() {
   const el = $('#genrebar');
   if (!el) return;
-  const counts = genreCounts(state.notes);
+  const counts = genreCounts(shownNotes());
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   el.innerHTML = '<button type="button" class="chip' + (state.mapGenre === 'all' ? ' active' : '') + '" data-mg="all">すべて ' + total + '</button>'
     + genres().map((g) => '<button type="button" class="chip' + (state.mapGenre === g.id ? ' active' : '') + '" data-mg="' + g.id + '" style="' + (state.mapGenre === g.id ? 'background:' + g.color + ';border-color:' + g.color : '') + '">' + g.emoji + ' ' + esc(g.label) + ' ' + (counts[g.id] || 0) + '</button>').join('')
@@ -1076,9 +1140,102 @@ function showSavePlaceSheet(r, manual = false) {
     hideResults();
     renderGenreBar(); drawSavedPins(); renderSidebar();
     sync?.schedule();
-    toast('📍 ' + displayTitle(note) + ' を保存しました（' + tierInfo(note.tier).label + '）');
+    if (note.tier === 'private' && !(state.showPrivate && vault.unlocked)) noticePrivateHidden(note);
+    else toast('📍 ' + displayTitle(note) + ' を保存しました（' + tierInfo(note.tier).label + '）');
   };
   if (manual) setTimeout(() => $('#pl-name', sh).focus(), 50);
+}
+
+
+// ---------------- プライベート表示のチェック ----------------
+
+function syncPrivateToggles() {
+  const on = state.showPrivate && vault.unlocked;
+  $$('.show-private').forEach((cb) => { cb.checked = on; });
+  $$('.priv-toggle').forEach((l) => l.classList.toggle('on', on));
+  document.body.classList.toggle('private-shown', on);
+}
+
+async function setShowPrivate(on) {
+  if (on && !vault.unlocked) {
+    state.showPrivate = true; // 解除できたら表示する
+    syncPrivateToggles();
+    showLock();
+    return;
+  }
+  state.showPrivate = !!on;
+  if (!state.showPrivate) {
+    if (state.tier === 'private') state.tier = 'all';
+    if (state.draft?.tier === 'private') { await flushSave(); state.draft = null; state.selectedId = null; $('.main').classList.remove('show-detail'); }
+  }
+  syncPrivateToggles();
+  renderAll();
+}
+
+// ---------------- 音声入力 ----------------
+
+let editorDictation = null;
+let dictBase = null; // 認識中の挿入位置
+let voiceMemoActive = false;
+
+function setMicState(on) {
+  const b = $('#mic-btn');
+  if (b) { b.classList.toggle('recording', on); b.setAttribute('aria-pressed', on ? 'true' : 'false'); b.textContent = on ? '⏹ 停止' : '🎙️ 音声入力'; }
+  $('#voice-status')?.classList.toggle('hidden', !on);
+  $$('.dock-btn.mic').forEach((x) => x.classList.toggle('recording', on && voiceMemoActive));
+}
+
+function ensureSpeech() {
+  if (!isSpeechSupported()) {
+    toast('このブラウザは音声入力に対応していません。Android の Chrome か、PC の Chrome / Edge をお使いください');
+    return false;
+  }
+  return true;
+}
+
+function toggleEditorDictation() {
+  if (editorDictation?.listening) { stopEditorDictation(); return; }
+  if (!ensureSpeech() || !state.draft) return;
+  const ta = $('#f-body');
+  const d = state.draft;
+  dictBase = { start: ta ? ta.selectionStart : null, end: ta ? ta.selectionEnd : null };
+  editorDictation = new Dictation({
+    onStart: () => setMicState(true),
+    onInterim: (t) => { const el = $('#voice-interim'); if (el) el.textContent = t || ''; },
+    onFinal: (t) => {
+      if (!state.draft || state.draft !== d) return;
+      const r = insertText(d.body, t, dictBase.start, dictBase.end);
+      d.body = r.text;
+      dictBase = { start: r.caret, end: r.caret };
+      const box = $('#f-body');
+      if (box) { box.value = d.body; box.setSelectionRange(r.caret, r.caret); autosize(box); }
+      scheduleSave();
+    },
+    onError: (msg) => { if (msg) toast(msg); },
+    onEnd: () => {
+      setMicState(false); editorDictation = null; voiceMemoActive = false;
+      $$('.dock-btn.mic').forEach((x) => x.classList.remove('recording'));
+      persistDraft().then(() => { renderList(); renderSidebar(); });
+    },
+  });
+  editorDictation.start();
+  setMicState(true);
+}
+
+function stopEditorDictation() {
+  if (editorDictation) { editorDictation.stop(); }
+  setMicState(false);
+}
+
+// 下のドック・サイドバーの「音声」：新しいメモを作ってすぐ聞き取りを始める
+async function startVoiceMemo() {
+  if (!ensureSpeech()) return;
+  await newNote('memo');
+  voiceMemoActive = true;
+  const ta = $('#f-body');
+  if (ta) ta.setSelectionRange(ta.value.length, ta.value.length);
+  toggleEditorDictation();
+  if (!editorDictation) voiceMemoActive = false;
 }
 
 // ---------------- ロック ----------------
@@ -1086,7 +1243,9 @@ function showSavePlaceSheet(r, manual = false) {
 function lockNow() {
   flushSave().then(() => {
     vault.lock();
+    state.showPrivate = false;
     if (state.draft?.tier === 'private') closeDetail();
+    syncPrivateToggles();
     renderAll();
     showLock();
   });
@@ -1106,13 +1265,14 @@ function showLock() {
     try {
       await vault.unlock(pass ? $('#lock-pass', el).value : '');
       el.remove();
+      syncPrivateToggles();
       renderAll();
       sync?.schedule();
     } catch (e) { const er = $('#lock-err', el); if (er) er.textContent = e.message; }
   };
   $('#lock-open', el).onclick = open;
   $('#lock-pass', el)?.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
-  $('#lock-skip', el).onclick = () => { el.remove(); renderAll(); };
+  $('#lock-skip', el).onclick = () => { state.showPrivate = false; el.remove(); syncPrivateToggles(); renderAll(); };
   setTimeout(() => $('#lock-pass', el)?.focus(), 50);
 }
 
@@ -1125,13 +1285,16 @@ function renderSettings() {
   const fbOk = isFirebaseConfigured(fbCfg);
   const drId = getDriveClientId();
   const drOk = isDriveConfigured(drId);
-  const live = state.notes.filter((n) => !n.deleted);
+  const privOn = state.showPrivate && vault.unlocked;
+  const live = shownNotes().filter((n) => !n.deleted);
   const priv = live.filter((n) => n.tier === 'private').length;
   el.innerHTML = '<div class="settings-inner">'
-    + '<div class="panel"><h2>⚙️ 設定</h2><p class="small muted">ノート ' + live.length + '件（🔒 プライベート ' + priv + '件 ・ ☁️ Googleドライブ ' + (live.length - priv) + '件）</p>'
+    + '<div class="panel"><h2>⚙️ 設定</h2><p class="small muted">ノート ' + live.length + '件（☁️ Googleドライブ ' + (live.length - priv) + '件' + (privOn ? ' ・ 🔒 プライベート ' + priv + '件' : '') + '）</p>'
+    + '<div class="field"><label>プライベートの表示</label><label class="priv-toggle inline"><input type="checkbox" class="show-private"' + (state.showPrivate ? ' checked' : '') + '><span class="box"></span><span>プライベート表示</span></label>'
+    + '<span class="tier-note">チェックを入れると、プライベートのノートとマップのピンを表示します。アプリを開いたときはいつも OFF です。</span></div>'
     + '<div class="field"><label>新しいノートの保存先（デフォルト）</label><div class="seg" id="def-tier">'
-    + '<button type="button" data-t="private" class="' + (state.settings.defaultTier === 'private' ? 'active private' : '') + '">🔒 プライベート（暗号化）</button>'
-    + '<button type="button" data-t="drive" class="' + (state.settings.defaultTier === 'drive' ? 'active drive' : '') + '">☁️ 通常（Googleドライブ）</button></div>'
+    + '<button type="button" data-t="drive" class="' + (state.settings.defaultTier === 'drive' ? 'active drive' : '') + '">☁️ 通常（Googleドライブ）</button>'
+    + '<button type="button" data-t="private" class="' + (state.settings.defaultTier === 'private' ? 'active private' : '') + '">🔒 プライベート（暗号化）</button></div>'
     + '<span class="tier-note">初期値はプライベートです。ノートごとにあとから変更できます。</span></div></div>'
 
     + '<div class="panel"><h2>🔐 暗号化とロック</h2>'
@@ -1181,6 +1344,7 @@ function renderSettings() {
     + '<div class="panel"><h2>ℹ️ このアプリについて</h2><p class="small muted">個人用ノートアプリ（PWA）。データはこの端末の IndexedDB に保存され、リポジトリには入りません。地図は OpenStreetMap / Leaflet を使っています。</p></div>'
     + '</div>';
 
+  $$('.show-private', el).forEach((cb) => cb.addEventListener('change', () => setShowPrivate(cb.checked)));
   $$('#def-tier button', el).forEach((b) => b.onclick = async () => { state.settings.defaultTier = b.dataset.t; await saveSettings(); renderSettings(); toast('デフォルトの保存先を ' + tierInfo(b.dataset.t).long + ' にしました'); });
   $('#st-lock', el)?.addEventListener('click', () => { if (vault.mode === 'device' && !vault.lockOnStart) { vault.setLockOnStart(true); } lockNow(); });
   $('#st-unlock', el)?.addEventListener('click', showLock);
