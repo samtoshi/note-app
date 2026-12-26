@@ -10,8 +10,14 @@ import { compressImage, formatBytes } from './images.js';
 import {
   allGenres, genreInfo, filterPlacesByGenre, genreCounts, googleMapsNavUrl, overpassNearbyQuery, OVERPASS_URL,
   nominatimSearchUrl, nominatimReverseUrl, normalizeNominatim, normalizeOverpass, placeNoteInput, formatDistance,
-  haversine, isValidCoord, roundCoord, slugGenre,
+  haversine, isValidCoord, roundCoord, slugGenre, guessGenre, pinDraftInput, withPinComment, suggestPlaceName,
 } from './map.js';
+import { externalLinkAttrs, extractUrls } from './links.js';
+import { parseEnex, stripMediaMarks, enexNoteType } from './enex.js';
+import {
+  getMapsKey, setMapsKey, getMapEnginePref, setMapEnginePref, resolveMapEngine, fallbackEngine, loadGoogleMaps,
+  DARK_GOOGLE_STYLE, normalizeGooglePlaces, googleTextSearch, googleNearbySearch, googleReverseGeocode, isLikelyMapsKey,
+} from './gmaps.js';
 import { parseSharePayload, bookmarkInput, isValidUrl, imagesFromClipboard, hostOf } from './share.js';
 import { cloudConfigured, loadFirebase, watchAuth, signInGoogle, signOutCloud, CloudStore } from './cloud.js';
 import { GoogleDrive, driveConfigured } from './gdrive.js';
@@ -58,6 +64,10 @@ const state = {
   leafletPromise: null,
   locked: false,
   showPrivate: false,   // プライベート表示のチェック（起動時はいつも OFF。保存しない）
+  mapEngine: 'osm',     // いま表示している地図（'osm' = Leaflet + Esri ダーク / 'google'）
+  gmaps: null,
+  savedMarkers: [],
+  resultMarkerList: [],
 };
 
 let sync = null;
@@ -79,6 +89,7 @@ async function loadSettings() {
   const s = await db.kvGet('settings', {});
   state.settings = { ...DEFAULT_SETTINGS, ...(s || {}) };
   if (state.settings.defaultTier !== 'drive') state.settings.defaultTier = 'private';
+  state.settings.openLinksInFirefox = state.settings.openLinksInFirefox !== false;
 }
 async function saveSettings() { await db.kvSet('settings', state.settings); }
 
@@ -104,6 +115,16 @@ function visibleNotes() {
     query: state.query, type: state.type, tier: state.tier, genre: state.genre, tag: state.tag, onlyDeleted: state.trash,
   }));
 }
+
+// ---------------- 外部リンク（Android では Firefox で開く） ----------------
+
+function linkOpts(extra = {}) {
+  return { ua: navigator.userAgent, openLinksInFirefox: state.settings.openLinksInFirefox !== false, ...extra };
+}
+/** ウェブのリンク（ブックマーク・本文の URL）。Android では Firefox の intent になる */
+function webLinkAttrs(url) { return externalLinkAttrs(url, linkOpts()); }
+/** Google マップのナビは intent にしない（Android では Google マップアプリで開けるように） */
+function mapsLinkAttrs(url) { return externalLinkAttrs(url, linkOpts({ firefox: false })); }
 
 // ---------------- 添付 ----------------
 
@@ -297,11 +318,11 @@ function renderShell() {
             <button class="btn small" id="locate-btn" type="button">📍 現在地</button>
             <div class="searchbox"><span class="ico">🔍</span><input id="place-search" type="search" placeholder="お店・場所を検索（例：尾山台 カフェ）" enterkeyhint="search"></div>
             <button class="btn small" id="nearby-btn" type="button">🍴 近くのお店</button>
-            <button class="btn small" id="pin-btn" type="button">📌 地図をタップして追加</button>
+            <button class="btn small" id="pin-btn" type="button">📌 現在地にピン止め</button>
           </div>
           <div class="genrebar" id="genrebar"></div>
         </div>
-        <div class="mapwrap"><div id="map"></div><div class="hint-tap hidden" id="hint-tap">地図をタップしてピンを置いてください</div><div class="results hidden" id="results"></div></div>
+        <div class="mapwrap"><div id="map"></div><div class="hint-tap" id="hint-tap">地図をタップするとピンを置けます</div><div class="results hidden" id="results"></div></div>
       </section>
       <section class="settingspane" id="settingspane"></section>
     </div>
@@ -374,7 +395,7 @@ function bindShell() {
   });
   $('#locate-btn').onclick = () => locateMe();
   $('#nearby-btn').onclick = () => searchNearby();
-  $('#pin-btn').onclick = () => { state.pinMode = !state.pinMode; $('#hint-tap').classList.toggle('hidden', !state.pinMode); $('#pin-btn').classList.toggle('primary', state.pinMode); };
+  $('#pin-btn').onclick = () => pinHere();
   const ps = $('#place-search');
   ps.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); searchPlaces(ps.value); } });
 }
@@ -393,7 +414,7 @@ function setView(v) {
   main.classList.toggle('view-settings', v === 'settings');
   if (v !== 'notes') main.classList.remove('show-detail');
   $$('#bottomnav button').forEach((b) => b.classList.toggle('active', b.dataset.nav === v));
-  if (v === 'map') initMap().then(() => { renderGenreBar(); drawSavedPins(); setTimeout(() => state.map?.invalidateSize(), 100); });
+  if (v === 'map') initMap().then(() => { renderGenreBar(); drawSavedPins(); setTimeout(() => mapInvalidate(), 100); });
   if (v === 'settings') renderSettings();
   syncPrivateToggles();
   renderSidebar();
@@ -520,11 +541,13 @@ async function renderList() {
       + '<span class="badge type">' + (g ? g.emoji : t.emoji) + ' ' + esc(g ? g.label : t.label) + '</span>'
       + tierBadge(n.tier)
       + (n.tags || []).slice(0, 3).map((x) => '<span class="tag">#' + esc(x) + '</span>').join('')
+      + (n.url && isValidUrl(n.url) ? '<a class="card-link" ' + webLinkAttrs(n.url) + ' title="' + esc(n.url) + '">🔗 ' + esc(hostOf(n.url) || 'リンク') + '</a>' : '')
       + '</div></div>'
       + ((n.attachments || []).length ? '<img class="thumb" alt="" data-thumb="' + esc(n.attachments[0].id) + '">' : '')
       + '</article>';
   }).join('') + (hiddenCount ? '<div class="empty small">🔒 ロック中のプライベートノートが ' + hiddenCount + '件あります。<button class="btn small" type="button" id="unlock-inline">ロック解除</button></div>' : '');
   $$('.card', el).forEach((c) => c.onclick = () => openNote(c.dataset.id));
+  $$('.card-link', el).forEach((a) => a.onclick = (e) => e.stopPropagation());
   $('#unlock-inline')?.addEventListener('click', showLock);
   for (const img of $$('img[data-thumb]', el)) {
     const u = await thumbUrl(img.dataset.thumb);
@@ -566,7 +589,7 @@ async function renderDetail() {
     <div class="editor-body">
       <input class="title-input" id="f-title" placeholder="タイトル" value="${esc(d.title)}">
       <div class="row small muted">${tierBadge(d.tier)} <span>${d.tier === 'private' ? '端末で暗号化してからクラウドに保存します' : '通常のノートとして Google ドライブに保存します'}</span> ・ 更新 ${esc(new Date(d.updatedAt).toLocaleString('ja-JP'))}</div>
-      ${d.type === 'bookmark' || d.url ? '<div class="link-box"><div class="field" style="margin:0"><label>URL</label><input id="f-url" type="url" inputmode="url" placeholder="https://" value="' + esc(d.url || '') + '"></div>' + (d.url && isValidUrl(d.url) ? '<div style="margin-top:6px"><a href="' + esc(d.url) + '" target="_blank" rel="noopener noreferrer">🔗 ' + esc(d.url) + ' を開く</a></div>' : '') + '</div>' : ''}
+      ${d.type === 'bookmark' || d.url ? '<div class="link-box"><div class="field" style="margin:0"><label>URL</label><input id="f-url" type="url" inputmode="url" placeholder="https://" value="' + esc(d.url || '') + '"></div>' + (d.url && isValidUrl(d.url) ? '<div style="margin-top:6px"><a ' + webLinkAttrs(d.url) + '>🔗 ' + esc(d.url) + ' を開く</a></div>' : '') + '</div>' : ''}
       ${d.type === 'place' ? `<div class="place-box">
           <div class="grid2">
             <div class="field" style="margin:4px 0"><label>場所の名前</label><input id="f-place-name" value="${esc(place.name || '')}"></div>
@@ -574,7 +597,7 @@ async function renderDetail() {
           </div>
           <div class="field" style="margin:4px 0"><label>住所</label><input id="f-place-address" value="${esc(place.address || '')}"></div>
           <div class="row small">
-            ${isValidCoord(place.lat, place.lng) ? '<span class="muted">座標 ' + place.lat + ', ' + place.lng + '</span><a class="btn small" target="_blank" rel="noopener" href="' + googleMapsNavUrl(place.lat, place.lng) + '">🧭 Googleマップでナビ</a>' : '<span class="muted">座標はまだありません</span>'}
+            ${isValidCoord(place.lat, place.lng) ? '<span class="muted">座標 ' + place.lat + ', ' + place.lng + '</span><a class="btn small" ' + mapsLinkAttrs(googleMapsNavUrl(place.lat, place.lng)) + '>🧭 Googleマップでナビ</a>' : '<span class="muted">座標はまだありません</span>'}
             <button class="btn small" type="button" id="pick-on-map">🗺️ マップで位置を${isValidCoord(place.lat, place.lng) ? '見る' : '指定'}</button>
           </div>
         </div>` : ''}
@@ -586,6 +609,7 @@ async function renderDetail() {
           <div class="field" style="margin:4px 0"><label>店名・支払先</label><input id="f-r-vendor" value="${esc(rc.vendor || '')}"></div>
         </div>` : ''}
       <textarea class="body-input" id="f-body" placeholder="${d.type === 'receipt' ? 'メモ（用途など）' : '本文'}">${esc(d.body)}</textarea>
+      <div class="body-links" id="body-links"></div>
       <div class="voice-status hidden" id="voice-status" aria-live="polite"><span class="rec-dot"></span><span class="voice-label">聞いています…</span><span class="voice-interim" id="voice-interim"></span><button type="button" class="btn small" id="voice-stop">停止</button></div>
       <div class="attachments" id="attachments"></div>
       <div class="field"><label>タグ（カンマや空白で区切る）</label><input id="f-tags" value="${esc((d.tags || []).join(', '))}" placeholder="例：仕事, アイデア"></div>
@@ -602,7 +626,7 @@ async function renderDetail() {
   const bind = (sel, ev, fn) => { const x = $(sel, el); if (x) x.addEventListener(ev, fn); };
   bind('#back-btn', 'click', async () => { await flushSave(); if (state.isNew && draftIsEmpty(state.draft)) { /* 何もない */ } closeDetail(); renderSidebar(); });
   bind('#f-title', 'input', (e) => { d.title = e.target.value; scheduleSave(); });
-  bind('#f-body', 'input', (e) => { d.body = e.target.value; autosize(e.target); scheduleSave(); });
+  bind('#f-body', 'input', (e) => { d.body = e.target.value; autosize(e.target); scheduleSave(); renderBodyLinks(); });
   bind('#f-tags', 'input', (e) => { d.tags = e.target.value; scheduleSave(); });
   bind('#f-url', 'input', (e) => { d.url = e.target.value.trim(); scheduleSave(); });
   bind('#f-place-name', 'input', (e) => { d.place = { ...(d.place || {}), name: e.target.value }; scheduleSave(); });
@@ -642,11 +666,24 @@ async function renderDetail() {
     await flushSave();
     setView('map');
     await initMap();
-    if (isValidCoord(d.place?.lat, d.place?.lng)) state.map.setView([d.place.lat, d.place.lng], 16);
-    else { state.pinForNoteId = d.id; state.pinMode = true; $('#hint-tap').classList.remove('hidden'); }
+    if (isValidCoord(d.place?.lat, d.place?.lng)) mapSetView(d.place.lat, d.place.lng, 16);
+    else { state.pinForNoteId = d.id; setHint(''); }
   });
   autosize($('#f-body', el));
+  renderBodyLinks();
   await renderAttachments();
+}
+
+/** 本文の中の URL をリンクとして並べる（テキストエリアの中はリンクにできないため） */
+function renderBodyLinks() {
+  const box = $('#body-links');
+  const d = state.draft;
+  if (!box || !d) return;
+  const urls = extractUrls([d.body, d.title].filter(Boolean).join('\n')).filter((u) => u !== d.url);
+  box.innerHTML = urls.length
+    ? '<span class="small muted">本文のリンク</span>' + urls.map((u) => '<a class="body-link" ' + webLinkAttrs(u) + '>🔗 ' + esc(u.length > 60 ? u.slice(0, 57) + '…' : u) + '</a>').join('')
+    : '';
+  box.classList.toggle('hidden', !urls.length);
 }
 
 function autosize(t) { if (!t) return; t.style.height = 'auto'; t.style.height = Math.max(280, t.scrollHeight) + 'px'; }
@@ -707,7 +744,13 @@ function sheet(html) {
   document.body.append(bd, sh);
   return sh;
 }
-function closeSheet() { $('#sheet-bd')?.remove(); $('#sheet')?.remove(); }
+let sheetCleanup = null;
+function closeSheet() {
+  const had = !!($('#sheet-bd') || $('#sheet'));
+  $('#sheet-bd')?.remove(); $('#sheet')?.remove();
+  const fn = sheetCleanup; sheetCleanup = null;
+  if (had && fn) fn();
+}
 
 function showCreateMenu() {
   const sh = sheet(`<h2>新しく作成</h2>
@@ -726,7 +769,7 @@ function showCreateMenu() {
     closeSheet();
     if (c === 'receipt') startReceipt();
     else if (c === 'bookmark') showBookmarkDialog();
-    else if (c === 'place') { setView('map'); toast('検索するか、地図をタップして場所を保存できます'); }
+    else if (c === 'place') { setView('map'); toast('地図をタップすると、ピン止めとコメントができます'); }
     else if (c === 'paste' || c === 'image') {
       await newNote('memo');
       if (c === 'paste') pasteImageFromClipboard(); else $('#img-input')?.click();
@@ -901,54 +944,220 @@ function loadLeaflet() {
   return state.leafletPromise;
 }
 
+const isGoogleMap = () => state.mapEngine === 'google' && !!state.gmaps;
+
+async function lastMapView() {
+  return (await db.kvGet('mapView', null)) || { lat: 35.6074, lng: 139.6687, zoom: 14 }; // 初期表示：尾山台あたり
+}
+function rememberMapView() {
+  const c = mapCenter();
+  const zoom = isGoogleMap() ? state.map.getZoom() : state.map.getZoom();
+  db.kvSet('mapView', { lat: c.lat, lng: c.lng, zoom: zoom || 14 }).catch(() => {});
+}
+
+let mapInitPromise = null;
 async function initMap() {
   if (state.map) return state.map;
+  if (mapInitPromise) return mapInitPromise;
+  mapInitPromise = (async () => {
+    const choice = resolveMapEngine({ engine: getMapEnginePref(), key: getMapsKey() });
+    if (choice.engine === 'google') {
+      try {
+        const maps = await loadGoogleMaps(choice.key);
+        await createGoogleMap(maps);
+        return state.map;
+      } catch (e) {
+        console.warn('Google マップを使えません', e);
+        const fb = fallbackEngine(e.reason || 'load-failed');
+        toast(fb.message);
+        destroyMap();
+      }
+    }
+    return createLeafletMap();
+  })();
+  try { return await mapInitPromise; } finally { mapInitPromise = null; }
+}
+
+async function createLeafletMap() {
   let L;
   try { L = await loadLeaflet(); } catch (e) { $('#map').innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; return null; }
-  const last = (await db.kvGet('mapView', null)) || { lat: 35.6074, lng: 139.6687, zoom: 14 }; // 初期表示：尾山台あたり
+  const last = await lastMapView();
   const map = L.map('map', { zoomControl: true }).setView([last.lat, last.lng], last.zoom || 14);
   L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, maxNativeZoom: 16, attribution: 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, and the GIS user community' }).addTo(map);
   state.markers = L.layerGroup().addTo(map);
-  map.on('moveend', () => { const c = map.getCenter(); db.kvSet('mapView', { lat: c.lat, lng: c.lng, zoom: map.getZoom() }).catch(() => {}); });
-  map.on('click', (e) => onMapClick(e.latlng));
+  map.on('moveend', rememberMapView);
+  map.on('click', (e) => onMapClick({ lat: e.latlng.lat, lng: e.latlng.lng }));
+  state.mapEngine = 'osm';
   state.map = map;
+  updateEngineBadge();
   return map;
+}
+
+async function createGoogleMap(maps) {
+  const last = await lastMapView();
+  state.gmaps = maps;
+  state.mapEngine = 'google';
+  const map = new maps.Map($('#map'), {
+    center: { lat: last.lat, lng: last.lng },
+    zoom: last.zoom || 14,
+    styles: DARK_GOOGLE_STYLE,
+    backgroundColor: '#0b0d11',
+    mapTypeControl: false,
+    streetViewControl: false,
+    fullscreenControl: false,
+    clickableIcons: true,
+    gestureHandling: 'greedy',
+  });
+  map.addListener('idle', rememberMapView);
+  map.addListener('click', (e) => {
+    if (e.placeId) e.stop?.(); // お店のアイコンをタップしても、その場所にピンを置く
+    onMapClick({ lat: e.latLng.lat(), lng: e.latLng.lng() }, e.placeId || null);
+  });
+  state.map = map;
+  // キーが不正・制限に合わないときは、あとから gm_authFailure が呼ばれる
+  const prev = globalThis.gm_authFailure;
+  globalThis.gm_authFailure = () => { if (typeof prev === 'function') prev(); switchToLeafletFallback('auth'); };
+  updateEngineBadge();
+  return map;
+}
+
+async function switchToLeafletFallback(reason) {
+  if (state.mapEngine !== 'google') return;
+  toast(fallbackEngine(reason).message);
+  destroyMap();
+  await createLeafletMap();
+  renderGenreBar();
+  drawSavedPins();
+}
+
+function destroyMap() {
+  try { if (state.mapEngine === 'osm' && state.map?.remove) state.map.remove(); } catch { /* ignore */ }
+  state.map = null;
+  state.markers = null;
+  state.savedMarkers = [];
+  state.resultMarkerList = [];
+  state.tempMarker = null;
+  state.hereMarker = null;
+  state.gmaps = null;
+  state.mapEngine = 'osm';
+  const el = $('#map');
+  if (el) { el.innerHTML = ''; el.className = ''; el.removeAttribute('style'); el.removeAttribute('tabindex'); }
+}
+
+/** 設定で地図を変えたとき */
+async function reloadMapEngine() {
+  destroyMap();
+  if (state.view === 'map') { await initMap(); renderGenreBar(); drawSavedPins(); }
+}
+
+function updateEngineBadge() {
+  const el = $('#map-engine');
+  if (el) el.textContent = state.mapEngine === 'google' ? 'Googleマップ' : 'OpenStreetMap';
+}
+
+// ---- 地図の操作（Leaflet / Google マップ共通） ----
+
+function mapCenter() {
+  if (!state.map) return state.here || { lat: 35.6074, lng: 139.6687 };
+  const c = state.map.getCenter();
+  return { lat: typeof c.lat === 'function' ? c.lat() : c.lat, lng: typeof c.lng === 'function' ? c.lng() : c.lng };
+}
+function mapSetView(lat, lng, zoom) {
+  if (!state.map) return;
+  if (isGoogleMap()) { state.map.setCenter({ lat, lng }); if (zoom) state.map.setZoom(zoom); }
+  else state.map.setView([lat, lng], zoom || state.map.getZoom());
+}
+function mapFitBounds(points) {
+  if (!state.map || !points.length) return;
+  if (isGoogleMap()) {
+    const b = new state.gmaps.LatLngBounds();
+    points.forEach((p) => b.extend({ lat: p.lat, lng: p.lng }));
+    state.map.fitBounds(b, 40);
+    state.gmaps.event.addListenerOnce(state.map, 'idle', () => { if (state.map.getZoom() > 17) state.map.setZoom(17); });
+  } else state.map.fitBounds(points.map((p) => [p.lat, p.lng]), { padding: [40, 40], maxZoom: 17 });
+}
+function mapInvalidate() {
+  if (!state.map) return;
+  if (isGoogleMap()) state.gmaps.event.trigger(state.map, 'resize');
+  else state.map.invalidateSize();
 }
 
 function pinIcon(g, temp = false) {
   const L = globalThis.L;
   return L.divIcon({
     className: '',
-    html: '<div class="pin' + (temp ? ' temp' : '') + '" style="background:' + (temp ? '#333' : g.color) + '"><span>' + (temp ? '➕' : g.emoji) + '</span></div>',
+    html: '<div class="pin' + (temp ? ' temp' : '') + '" style="background:' + (temp ? '#d4a64a' : g.color) + '"><span>' + (temp ? '➕' : g.emoji) + '</span></div>',
     iconSize: [30, 30], iconAnchor: [15, 30], popupAnchor: [0, -28],
   });
+}
+
+function googlePinSvg(color, temp = false) {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="34" height="44" viewBox="0 0 34 44">'
+    + '<path d="M17 1.5C8.7 1.5 2 8.1 2 16.3 2 27.4 17 42.5 17 42.5S32 27.4 32 16.3C32 8.1 25.3 1.5 17 1.5z" fill="' + color + '" stroke="' + (temp ? '#eef1f6' : '#0b0d11') + '" stroke-width="2"' + (temp ? ' stroke-dasharray="4 3"' : '') + '/>'
+    + '<circle cx="17" cy="16" r="6" fill="#0b0d11" fill-opacity=".55"/></svg>';
+  return 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(svg);
+}
+
+/** 保存ピン・仮ピン・検索結果の丸を置く。戻り値は remove() を持つもの */
+function addPinMarker(lat, lng, g, { temp = false, onClick = null, title = '' } = {}) {
+  if (isGoogleMap()) {
+    const maps = state.gmaps;
+    const m = new maps.Marker({
+      position: { lat, lng }, map: state.map, title,
+      icon: { url: googlePinSvg(temp ? '#d4a64a' : g.color, temp), scaledSize: new maps.Size(34, 44), anchor: new maps.Point(17, 43) },
+      zIndex: temp ? 999 : undefined,
+    });
+    if (onClick) m.addListener('click', onClick);
+    return { remove: () => m.setMap(null) };
+  }
+  const L = globalThis.L;
+  const m = L.marker([lat, lng], { icon: pinIcon(g, temp), title }).addTo(state.map);
+  if (onClick) m.on('click', onClick);
+  return { remove: () => m.remove() };
+}
+
+function addResultDot(lat, lng, color, onClick) {
+  if (isGoogleMap()) {
+    const m = new state.gmaps.Marker({
+      position: { lat, lng }, map: state.map,
+      icon: { path: state.gmaps.SymbolPath.CIRCLE, scale: 7, fillColor: color, fillOpacity: .85, strokeColor: '#0b0d11', strokeWeight: 2 },
+    });
+    if (onClick) m.addListener('click', onClick);
+    return { remove: () => m.setMap(null) };
+  }
+  const m = globalThis.L.circleMarker([lat, lng], { radius: 7, color, fillOpacity: .8 }).addTo(state.map);
+  if (onClick) m.on('click', onClick);
+  return { remove: () => m.remove() };
+}
+
+function setTempMarker(lat, lng) {
+  clearTempMarker();
+  if (!state.map) return;
+  state.tempMarker = addPinMarker(lat, lng, null, { temp: true });
+}
+function clearTempMarker() {
+  if (state.tempMarker) { try { state.tempMarker.remove(); } catch { /* ignore */ } state.tempMarker = null; }
 }
 
 let pinSeq = 0;
 async function drawSavedPins() {
   const map = state.map;
-  if (!map || !state.markers) return;
+  if (!map) return;
   const seq = ++pinSeq;
-  state.markers.clearLayers();
-  const L = globalThis.L;
+  if (state.mapEngine === 'osm' && state.markers) state.markers.clearLayers();
+  for (const m of state.savedMarkers) { try { m.remove(); } catch { /* ignore */ } }
+  state.savedMarkers = [];
+  // プライベート表示 OFF のときはプライベートのピンを出さない
   const places = filterPlacesByGenre(shownNotes(), state.mapGenre);
   for (const n of places) {
     const g = ginfo(n.genre);
-    const m = L.marker([n.place.lat, n.place.lng], { icon: pinIcon(g), title: displayTitle(n) });
-    m.bindPopup('<div class="popup"><h4>' + g.emoji + ' ' + esc(displayTitle(n)) + '</h4>'
-      + (n.place.address ? '<div class="muted small">' + esc(n.place.address) + '</div>' : '')
-      + (n.body ? '<div>' + esc(String(n.body).slice(0, 120)) + '</div>' : '')
-      + '<div style="margin-top:4px">' + tierBadge(n.tier) + '</div>'
-      + ((n.attachments || []).length ? '<img alt="" data-popthumb="' + esc(n.attachments[0].id) + '">' : '')
-      + '<div class="acts"><a class="btn small primary" target="_blank" rel="noopener" href="' + googleMapsNavUrl(n.place.lat, n.place.lng) + '">🧭 Googleマップでナビ</a>'
-      + '<button class="btn small" type="button" data-open-note="' + esc(n.id) + '">ノートを開く</button></div></div>', { autoPanPadding: [12, 12], maxWidth: 260 });
-    m.on('popupopen', async (e) => {
-      const root = e.popup.getElement();
-      const img = $('[data-popthumb]', root);
-      if (img) { const u = await thumbUrl(img.dataset.popthumb); if (u) img.src = u; }
-      $('[data-open-note]', root)?.addEventListener('click', () => openNote(n.id));
-    });
-    state.markers.addLayer(m);
+    if (isGoogleMap()) {
+      state.savedMarkers.push(addPinMarker(n.place.lat, n.place.lng, g, { title: displayTitle(n), onClick: () => showPinDetail(n.id) }));
+    } else {
+      const m = globalThis.L.marker([n.place.lat, n.place.lng], { icon: pinIcon(g), title: displayTitle(n) });
+      m.on('click', () => showPinDetail(n.id));
+      state.markers.addLayer(m);
+    }
   }
   if (seq !== pinSeq) return;
 }
@@ -959,8 +1168,10 @@ function renderGenreBar() {
   const counts = genreCounts(shownNotes());
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   el.innerHTML = '<button type="button" class="chip' + (state.mapGenre === 'all' ? ' active' : '') + '" data-mg="all">すべて ' + total + '</button>'
-    + genres().map((g) => '<button type="button" class="chip' + (state.mapGenre === g.id ? ' active' : '') + '" data-mg="' + g.id + '" style="' + (state.mapGenre === g.id ? 'background:' + g.color + ';border-color:' + g.color : '') + '">' + g.emoji + ' ' + esc(g.label) + ' ' + (counts[g.id] || 0) + '</button>').join('')
-    + '<button type="button" class="chip" data-mg="__add">＋ ジャンル</button>';
+    + genres().map((g) => '<button type="button" class="chip' + (state.mapGenre === g.id ? ' active' : '') + '" data-mg="' + g.id + '" style="' + (state.mapGenre === g.id ? 'background:' + g.color + ';border-color:' + g.color + ';color:#0b0d11' : 'border-color:' + g.color) + '">' + g.emoji + ' ' + esc(g.label) + ' ' + (counts[g.id] || 0) + '</button>').join('')
+    + '<button type="button" class="chip" data-mg="__add">＋ ジャンル</button>'
+    + '<span class="engine-badge small muted" id="map-engine"></span>';
+  updateEngineBadge();
   $$('[data-mg]', el).forEach((b) => b.onclick = () => {
     if (b.dataset.mg === '__add') { addGenrePrompt(); return; }
     state.mapGenre = b.dataset.mg; renderGenreBar(); drawSavedPins();
@@ -977,32 +1188,67 @@ function addGenrePrompt() {
   saveSettings().then(() => { renderGenreBar(); renderSidebar(); if (state.view === 'settings') renderSettings(); });
 }
 
+function getPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) { reject(new Error('この端末では位置情報が使えません')); return; }
+    navigator.geolocation.getCurrentPosition((pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }), reject, { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 });
+  });
+}
+
+function showHere(lat, lng) {
+  state.here = { lat, lng };
+  if (state.hereMarker) { try { state.hereMarker.remove(); } catch { /* ignore */ } }
+  if (isGoogleMap()) {
+    const m = new state.gmaps.Marker({
+      position: { lat, lng }, map: state.map, title: '現在地',
+      icon: { path: state.gmaps.SymbolPath.CIRCLE, scale: 8, fillColor: '#8aa4c8', fillOpacity: 1, strokeColor: '#eef1f6', strokeWeight: 3 },
+    });
+    state.hereMarker = { remove: () => m.setMap(null) };
+  } else {
+    state.hereMarker = globalThis.L.circleMarker([lat, lng], { radius: 8, color: '#eef1f6', weight: 3, fillColor: '#8aa4c8', fillOpacity: 1 }).addTo(state.map);
+  }
+}
+
 function locateMe(thenNearby = false) {
   if (!navigator.geolocation) { toast('この端末では位置情報が使えません'); return; }
   toast('現在地を取得しています…');
-  navigator.geolocation.getCurrentPosition(async (pos) => {
+  getPosition().then(async ({ lat, lng }) => {
     await initMap();
-    const { latitude: lat, longitude: lng } = pos.coords;
-    state.here = { lat, lng };
-    const L = globalThis.L;
-    if (state.hereMarker) state.hereMarker.remove();
-    state.hereMarker = L.circleMarker([lat, lng], { radius: 8, color: '#fff', weight: 3, fillColor: '#1a73e8', fillOpacity: 1 }).addTo(state.map);
-    state.map.setView([lat, lng], 16);
+    showHere(lat, lng);
+    mapSetView(lat, lng, 16);
     if (thenNearby) searchNearby();
-  }, (err) => toast('現在地を取得できませんでした（' + (err.message || err.code) + '）'), { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 });
+  }, (err) => toast('現在地を取得できませんでした（' + (err.message || err.code) + '）'));
 }
 
-function mapCenter() {
-  if (state.map) { const c = state.map.getCenter(); return { lat: c.lat, lng: c.lng }; }
-  return state.here || { lat: 35.6074, lng: 139.6687 };
+/** 「現在地にピン止め」：現在地に仮ピンを置いて、ピン止め＆コメントのシートを開く */
+async function pinHere() {
+  await initMap();
+  if (!state.map) return;
+  let pos = null;
+  if (navigator.geolocation) {
+    toast('現在地を取得しています…');
+    try { pos = await getPosition(); showHere(pos.lat, pos.lng); } catch (e) { toast('現在地を取得できなかったので、地図の中心にピンを置きます'); }
+  }
+  const p = pos || mapCenter();
+  mapSetView(p.lat, p.lng, 17);
+  await dropPinAndComment({ lat: p.lat, lng: p.lng, name: '', genre: 'other' });
 }
 
 async function searchPlaces(q) {
   q = String(q || '').trim();
   if (!q) return;
   await initMap();
+  if (!state.map) return;
   showResults('<div class="rhead"><span>検索中…</span></div>');
   const c = state.here || mapCenter();
+  if (isGoogleMap()) {
+    try {
+      const res = await googleTextSearch(state.gmaps, state.map, q, c);
+      const items = normalizeGooglePlaces(res, state.here || c, guessGenreSafe, haversine);
+      showSearchResults(items, '「' + q + '」の検索結果');
+      return;
+    } catch (e) { console.warn('Places 検索に失敗。OpenStreetMap で探します', e); }
+  }
   try {
     const res = await fetch(nominatimSearchUrl(q, { lat: c.lat, lng: c.lng }), { headers: { Accept: 'application/json' } });
     if (!res.ok) throw new Error('検索サービスが応答しません（' + res.status + '）');
@@ -1011,10 +1257,23 @@ async function searchPlaces(q) {
   } catch (e) { showResults('<div class="rhead"><span>検索できませんでした</span><button class="btn small" type="button" id="res-close">閉じる</button></div><div class="small muted" style="padding:6px 8px">' + esc(e.message) + '</div>'); $('#res-close').onclick = hideResults; }
 }
 
+function guessGenreSafe(tags) {
+  try { return guessGenre(tags); } catch { return 'other'; }
+}
+
 async function searchNearby(kind = 'all') {
   await initMap();
+  if (!state.map) return;
   const c = state.here || mapCenter();
   showResults('<div class="rhead"><span>近くのお店を探しています…</span></div>');
+  if (isGoogleMap()) {
+    try {
+      const res = await googleNearbySearch(state.gmaps, state.map, c, kind);
+      const items = normalizeGooglePlaces(res, c, guessGenreSafe, haversine).sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0));
+      showSearchResults(items, '近くのお店・スポット');
+      return;
+    } catch (e) { console.warn('Places の近く検索に失敗。OpenStreetMap で探します', e); }
+  }
   try {
     const res = await fetch(OVERPASS_URL, { method: 'POST', body: 'data=' + encodeURIComponent(overpassNearbyQuery(c.lat, c.lng, 700, kind)), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
     if (!res.ok) throw new Error('Overpass ' + res.status);
@@ -1030,17 +1289,18 @@ async function searchNearby(kind = 'all') {
   }
 }
 
-let resultMarkers = null;
 function showResults(html) { const el = $('#results'); el.innerHTML = html; el.classList.remove('hidden'); }
+function clearResultMarkers() {
+  for (const m of state.resultMarkerList) { try { m.remove(); } catch { /* ignore */ } }
+  state.resultMarkerList = [];
+}
 function hideResults() {
   $('#results').classList.add('hidden');
-  if (resultMarkers) { resultMarkers.remove(); resultMarkers = null; }
+  clearResultMarkers();
 }
 
 function showSearchResults(items, title) {
-  const L = globalThis.L;
-  if (resultMarkers) resultMarkers.remove();
-  resultMarkers = L.layerGroup().addTo(state.map);
+  clearResultMarkers();
   if (!items.length) {
     showResults('<div class="rhead"><span>' + esc(title) + '：見つかりませんでした</span><button class="btn small" type="button" id="res-close">閉じる</button></div>');
     $('#res-close').onclick = hideResults;
@@ -1051,28 +1311,31 @@ function showSearchResults(items, title) {
       const g = ginfo(r.genre);
       return '<div class="result" data-ri="' + i + '"><span style="font-size:22px">' + g.emoji + '</span>'
         + '<div><div class="nm">' + esc(r.name) + '</div><div class="ad">' + esc([r.distance != null ? formatDistance(r.distance) : '', r.address].filter(Boolean).join(' ・ ')) + '</div></div>'
-        + '<button class="btn small primary" type="button" data-save="' + i + '">保存</button></div>';
+        + '<button class="btn small primary" type="button" data-save="' + i + '">📌 ピン止め</button></div>';
     }).join(''));
   $('#res-close').onclick = hideResults;
-  const bounds = [];
-  items.forEach((r, i) => {
-    bounds.push([r.lat, r.lng]);
-    const m = L.circleMarker([r.lat, r.lng], { radius: 7, color: ginfo(r.genre).color, fillOpacity: .8 }).addTo(resultMarkers);
-    m.on('click', () => showSavePlaceSheet(r));
+  items.forEach((r) => {
+    state.resultMarkerList.push(addResultDot(r.lat, r.lng, ginfo(r.genre).color, () => openSearchResult(r)));
   });
-  if (bounds.length) state.map.fitBounds(bounds, { padding: [40, 40], maxZoom: 17 });
-  $$('[data-save]').forEach((b) => b.onclick = (e) => { e.stopPropagation(); showSavePlaceSheet(items[Number(b.dataset.save)]); });
-  $$('.result').forEach((row) => row.onclick = () => { const r = items[Number(row.dataset.ri)]; state.map.setView([r.lat, r.lng], 17); });
+  mapFitBounds(items);
+  $$('[data-save]').forEach((b) => b.onclick = (e) => { e.stopPropagation(); openSearchResult(items[Number(b.dataset.save)]); });
+  $$('.result').forEach((row) => row.onclick = () => openSearchResult(items[Number(row.dataset.ri)]));
 }
 
-async function onMapClick(latlng) {
+function openSearchResult(r) {
+  mapSetView(r.lat, r.lng, 17);
+  dropPinAndComment({ ...r });
+}
+
+async function onMapClick(latlng, placeId = null) {
   if (state.pinForNoteId) {
     const id = state.pinForNoteId;
-    state.pinForNoteId = null; state.pinMode = false; $('#hint-tap').classList.add('hidden');
+    state.pinForNoteId = null;
+    setHint('');
     const n = state.notes.find((x) => x.id === id);
     if (n) {
-      const addr = await reverseAddress(latlng.lat, latlng.lng);
-      const upd = { ...n, place: { ...(n.place || {}), lat: roundCoord(latlng.lat), lng: roundCoord(latlng.lng), address: n.place?.address || addr }, updatedAt: Date.now(), _dirty: true };
+      const info = await reversePlace(latlng.lat, latlng.lng);
+      const upd = { ...n, place: { ...(n.place || {}), lat: roundCoord(latlng.lat), lng: roundCoord(latlng.lng), address: n.place?.address || info.address }, updatedAt: Date.now(), _dirty: true };
       await db.putNote(upd);
       await reloadNotes();
       await openNote(id);
@@ -1080,40 +1343,138 @@ async function onMapClick(latlng) {
     }
     return;
   }
-  if (!state.pinMode) return;
-  state.pinMode = false;
-  $('#hint-tap').classList.add('hidden');
-  $('#pin-btn').classList.remove('primary');
-  if (state.tempMarker) state.tempMarker.remove();
-  state.tempMarker = globalThis.L.marker([latlng.lat, latlng.lng], { icon: pinIcon(null, true) }).addTo(state.map);
-  const addr = await reverseAddress(latlng.lat, latlng.lng);
-  showSavePlaceSheet({ name: '', address: addr, lat: latlng.lat, lng: latlng.lng, genre: 'other' }, true);
+  let name = '';
+  if (placeId && isGoogleMap() && state.gmaps.places?.PlacesService) {
+    name = await new Promise((resolve) => {
+      try {
+        new state.gmaps.places.PlacesService(state.map).getDetails({ placeId, fields: ['name'] }, (r, st) => resolve(st === 'OK' && r?.name ? r.name : ''));
+      } catch { resolve(''); }
+    });
+  }
+  await dropPinAndComment({ lat: latlng.lat, lng: latlng.lng, name, genre: 'other', fromTap: true });
 }
 
-async function reverseAddress(lat, lng) {
+function setHint(text) {
+  const h = $('#hint-tap');
+  if (!h) return;
+  if (state.pinForNoteId) { h.textContent = '地図をタップして、このノートの位置を指定してください'; h.classList.remove('hidden'); return; }
+  h.textContent = text || '地図をタップするとピンを置けます';
+  h.classList.remove('hidden');
+}
+
+/** 住所と場所名の候補を調べる（Google マップのときは Geocoder、だめなら Nominatim） */
+async function reversePlace(lat, lng) {
+  if (isGoogleMap()) {
+    const r = await googleReverseGeocode(state.gmaps, lat, lng);
+    if (r.address) return r;
+  }
   try {
     const res = await fetch(nominatimReverseUrl(lat, lng));
-    if (!res.ok) return '';
+    if (!res.ok) return { name: '', address: '' };
     const j = await res.json();
-    return String(j.display_name || '').replace(/,\s*日本$/, '');
-  } catch { return ''; }
+    return { name: j.name || '', address: String(j.display_name || '').replace(/,\s*日本$/, '') };
+  } catch { return { name: '', address: '' }; }
+}
+async function reverseAddress(lat, lng) { return (await reversePlace(lat, lng)).address; }
+
+/** 仮ピンを置いて「ピン止め＆コメント」シートを開く */
+async function dropPinAndComment(r) {
+  hideResults();
+  setTempMarker(r.lat, r.lng);
+  showPinSheet(r);
+  if (!r.address || !r.name) {
+    const info = await reversePlace(r.lat, r.lng);
+    const sh = $('#sheet');
+    if (!sh || sh.dataset.pin !== 'new') return;
+    const addr = $('#pl-address', sh);
+    if (addr && !addr.value && info.address) addr.value = info.address;
+    const nm = $('#pl-name', sh);
+    if (nm && !nm.value) {
+      const cand = r.name || info.name || suggestPlaceName(info.address);
+      if (cand) nm.value = cand;
+    }
+  }
 }
 
-function showSavePlaceSheet(r, manual = false) {
-  const def = state.settings.defaultTier;
-  const sh = sheet(`<h2>📍 場所を保存</h2>
-    <div class="field"><label>名前</label><input id="pl-name" value="${esc(r.name || '')}" placeholder="${manual ? 'この場所の名前' : ''}"></div>
-    <div class="field"><label>住所</label><input id="pl-address" value="${esc(r.address || '')}"></div>
-    <div class="grid2">
-      <div class="field"><label>ジャンル</label><select id="pl-genre">${genres().map((g) => '<option value="' + g.id + '"' + ((r.genre || 'other') === g.id ? ' selected' : '') + '>' + g.emoji + ' ' + esc(g.label) + '</option>').join('')}</select></div>
-      <div class="field"><label>座標</label><input value="${roundCoord(r.lat)}, ${roundCoord(r.lng)}" readonly></div>
-    </div>
-    <div class="field"><label>メモ</label><textarea id="pl-memo" rows="3" placeholder="感想・おすすめメニューなど"></textarea></div>
-    <div class="field"><label>写真</label><div class="row"><label class="btn small">📷 撮影<input type="file" accept="image/*" capture="environment" hidden id="pl-cam"></label><label class="btn small">🖼️ 画像をえらぶ<input type="file" accept="image/*" multiple hidden id="pl-file"></label></div><div class="attachments" id="pl-preview"></div></div>
-    <div class="field"><label>タグ</label><input id="pl-tags"></div>
-    <div class="field"><label>保存先</label>${tierSegHtml(def)}</div>
-    <div class="actions"><a class="btn" target="_blank" rel="noopener" href="${googleMapsNavUrl(r.lat, r.lng)}">🧭 Googleマップでナビ</a><button class="btn" type="button" id="pl-cancel">キャンセル</button><button class="btn primary" type="button" id="pl-save">保存</button></div>`);
+function genreChipsHtml(current) {
+  return '<div class="genre-chips" id="pl-genres" role="radiogroup" aria-label="ジャンル">'
+    + genres().map((g) => '<button type="button" role="radio" class="gchip' + ((current || 'other') === g.id ? ' active' : '') + '" data-g="' + esc(g.id) + '" aria-checked="' + ((current || 'other') === g.id) + '" style="--gc:' + g.color + '"><span class="dot"></span>' + g.emoji + ' ' + esc(g.label) + '</button>').join('')
+    + '<button type="button" class="gchip add" data-g="__add">＋ ジャンル</button></div>';
+}
+function bindGenreChips(root) {
+  const box = $('#pl-genres', root);
+  let cur = $('.gchip.active', box)?.dataset.g || 'other';
+  const bind = () => $$('.gchip', box).forEach((b) => b.onclick = () => {
+    if (b.dataset.g === '__add') {
+      const label = prompt('追加するジャンル名（例：病院、ジム）');
+      if (!label || !label.trim()) return;
+      const id = slugGenre(label.trim());
+      if (!genres().some((g) => g.id === id)) {
+        state.settings.customGenres = [...(state.settings.customGenres || []), { id, label: label.trim(), emoji: '📍' }];
+        saveSettings();
+      }
+      cur = id;
+      box.outerHTML = genreChipsHtml(cur);
+      bind();
+      return;
+    }
+    cur = b.dataset.g;
+    $$('.gchip', box).forEach((x) => { x.classList.toggle('active', x.dataset.g === cur); x.setAttribute('aria-checked', String(x.dataset.g === cur)); });
+  });
+  bind();
+  return () => cur;
+}
+
+// ---- シートの中の音声入力（コメント用） ----
+let sheetDictation = null;
+function bindSheetMic(sh, btnSel, taSel, statusSel) {
+  const btn = $(btnSel, sh);
+  const ta = $(taSel, sh);
+  if (!btn || !ta) return;
+  btn.onclick = () => {
+    if (sheetDictation?.listening) { sheetDictation.stop(); return; }
+    if (!ensureSpeech()) return;
+    stopEditorDictation();
+    let base = { start: ta.selectionStart ?? ta.value.length, end: ta.selectionEnd ?? ta.value.length };
+    const status = $(statusSel, sh);
+    sheetDictation = new Dictation({
+      onStart: () => { btn.classList.add('recording'); btn.textContent = '⏹ 停止'; status?.classList.remove('hidden'); },
+      onInterim: (t) => { const el = status && $('.voice-interim', status); if (el) el.textContent = t || ''; },
+      onFinal: (t) => {
+        const r = insertText(ta.value, t, base.start, base.end);
+        ta.value = r.text;
+        base = { start: r.caret, end: r.caret };
+        ta.dispatchEvent(new Event('input'));
+      },
+      onError: (msg) => { if (msg) toast(msg); },
+      onEnd: () => { btn.classList.remove('recording'); btn.textContent = '🎙️ 音声'; status?.classList.add('hidden'); sheetDictation = null; },
+    });
+    sheetDictation.start();
+  };
+}
+function stopSheetDictation() { if (sheetDictation) { try { sheetDictation.stop(); } catch { /* ignore */ } sheetDictation = null; } }
+
+/** 新しいピン：ピン止め＆コメント */
+function showPinSheet(r) {
+  const sh = sheet('<h2>📌 ピン止め＆コメント</h2>'
+    + '<div class="field"><label for="pl-name">場所名</label><input id="pl-name" value="' + esc(r.name || '') + '" placeholder="この場所の名前"></div>'
+    + '<div class="field"><label>ジャンル</label>' + genreChipsHtml(r.genre || 'other') + '</div>'
+    + '<div class="field"><div class="label-row"><label for="pl-memo">コメント</label><button type="button" class="btn small mic-btn" id="pl-mic">🎙️ 音声</button></div>'
+    + '<textarea id="pl-memo" class="comment-input" rows="4" placeholder="感想・おすすめ・メモなど"></textarea>'
+    + '<div class="voice-status hidden" id="pl-voice" aria-live="polite"><span class="rec-dot"></span><span class="voice-label">聞いています…</span><span class="voice-interim"></span></div></div>'
+    + '<details class="pin-more"><summary>住所・写真・タグ</summary>'
+    + '<div class="field"><label for="pl-address">住所</label><input id="pl-address" value="' + esc(r.address || '') + '"></div>'
+    + '<div class="field"><label>写真</label><div class="row"><label class="btn small">📷 撮影<input type="file" accept="image/*" capture="environment" hidden id="pl-cam"></label><label class="btn small">🖼️ 画像をえらぶ<input type="file" accept="image/*" multiple hidden id="pl-file"></label></div><div class="attachments" id="pl-preview"></div></div>'
+    + '<div class="field"><label for="pl-tags">タグ</label><input id="pl-tags"></div>'
+    + '<div class="small muted">座標 ' + roundCoord(r.lat) + ', ' + roundCoord(r.lng) + '</div></details>'
+    + '<div class="field"><label>保存先</label>' + tierSegHtml('private') + '</div>'
+    + '<div class="actions"><a class="btn" ' + mapsLinkAttrs(googleMapsNavUrl(r.lat, r.lng)) + '>🧭 Googleマップで開く</a><button class="btn" type="button" id="pl-cancel">キャンセル</button><button class="btn primary" type="button" id="pl-save">📌 保存</button></div>');
+  sh.dataset.pin = 'new';
+  sh.classList.add('pin-sheet');
+  sheetCleanup = () => { stopSheetDictation(); clearTempMarker(); };
   const getTier = bindTierSeg(sh);
+  const getGenre = bindGenreChips(sh);
+  bindSheetMic(sh, '#pl-mic', '#pl-memo', '#pl-voice');
   const imgs = [];
   const onFiles = async (fl) => {
     for (const f of fl) { const c = await compressImage(f); imgs.push({ ...c, url: URL.createObjectURL(c.blob) }); }
@@ -1121,12 +1482,17 @@ function showSavePlaceSheet(r, manual = false) {
   };
   $('#pl-cam', sh).onchange = (e) => onFiles(e.target.files);
   $('#pl-file', sh).onchange = (e) => onFiles(e.target.files);
-  $('#pl-cancel', sh).onclick = () => { closeSheet(); if (state.tempMarker) { state.tempMarker.remove(); state.tempMarker = null; } };
+  $('#pl-cancel', sh).onclick = () => closeSheet();
   $('#pl-save', sh).onclick = async () => {
+    stopSheetDictation();
     const name = $('#pl-name', sh).value.trim();
-    const input = placeNoteInput({ ...r, name: name || r.name || '名前のない場所', address: $('#pl-address', sh).value.trim() }, { genre: $('#pl-genre', sh).value, memo: $('#pl-memo', sh).value, tier: getTier() });
+    const input = pinDraftInput({
+      ...r, name: name || r.name || '名前のない場所', address: $('#pl-address', sh).value.trim(),
+      genre: getGenre(), comment: $('#pl-memo', sh).value, tier: getTier(),
+    });
     input.tags = $('#pl-tags', sh).value;
     const note = createNote(input, state.settings);
+    if (note.tier === 'private' && !vault.unlocked) { toast('プライベートに保存するにはロックを解除してください'); return; }
     for (const c of imgs) {
       const id = newId('a');
       await db.putAttachment({ id, noteId: note.id, blob: c.blob, mime: c.mime, name: c.name });
@@ -1135,15 +1501,53 @@ function showSavePlaceSheet(r, manual = false) {
     note._dirty = true;
     await db.putNote(note);
     await reloadNotes();
+    sheetCleanup = null;
     closeSheet();
-    if (state.tempMarker) { state.tempMarker.remove(); state.tempMarker = null; }
+    clearTempMarker();
     hideResults();
-    renderGenreBar(); drawSavedPins(); renderSidebar();
+    renderGenreBar(); drawSavedPins(); renderSidebar(); renderList();
     sync?.schedule();
     if (note.tier === 'private' && !(state.showPrivate && vault.unlocked)) noticePrivateHidden(note);
-    else toast('📍 ' + displayTitle(note) + ' を保存しました（' + tierInfo(note.tier).label + '）');
+    else toast('📌 ' + displayTitle(note) + ' をピン止めしました（' + tierInfo(note.tier).label + '）');
   };
-  if (manual) setTimeout(() => $('#pl-name', sh).focus(), 50);
+}
+
+/** 保存ずみのピン：詳細カード（コメントをその場で編集して保存できる） */
+async function showPinDetail(id) {
+  const n = state.notes.find((x) => x.id === id);
+  if (!n) return;
+  if (n.tier === 'private' && !(state.showPrivate && vault.unlocked)) return;
+  const g = ginfo(n.genre);
+  const sh = sheet('<div class="pin-detail-head"><h2>' + g.emoji + ' ' + esc(displayTitle(n)) + '</h2>'
+    + '<div class="row small"><span class="badge genre" style="--gc:' + g.color + '">' + g.emoji + ' ' + esc(g.label) + '</span>' + tierBadge(n.tier) + '</div>'
+    + (n.place?.address ? '<div class="small muted pin-addr">📍 ' + esc(n.place.address) + '</div>' : '') + '</div>'
+    + ((n.attachments || []).length ? '<div class="attachments" id="pd-atts">' + n.attachments.map((a) => '<div class="att"><img alt="" data-pdatt="' + esc(a.id) + '"></div>').join('') + '</div>' : '')
+    + '<div class="field"><div class="label-row"><label for="pd-comment">コメント</label><button type="button" class="btn small mic-btn" id="pd-mic">🎙️ 音声</button></div>'
+    + '<textarea id="pd-comment" class="comment-input" rows="4" placeholder="コメントを追加…">' + esc(n.body || '') + '</textarea>'
+    + '<div class="voice-status hidden" id="pd-voice" aria-live="polite"><span class="rec-dot"></span><span class="voice-label">聞いています…</span><span class="voice-interim"></span></div></div>'
+    + '<div class="actions pin-actions"><a class="btn" ' + mapsLinkAttrs(googleMapsNavUrl(n.place.lat, n.place.lng)) + '>🧭 Googleマップで開く</a>'
+    + '<button class="btn" type="button" id="pd-open">🗒️ ノート詳細を開く</button>'
+    + '<button class="btn" type="button" id="pd-close">閉じる</button>'
+    + '<button class="btn primary" type="button" id="pd-save">コメントを保存</button></div>');
+  sh.dataset.pin = 'detail';
+  sh.classList.add('pin-sheet');
+  sheetCleanup = () => stopSheetDictation();
+  bindSheetMic(sh, '#pd-mic', '#pd-comment', '#pd-voice');
+  for (const img of $$('img[data-pdatt]', sh)) { const u = await thumbUrl(img.dataset.pdatt); if (u) { img.src = u; img.onclick = () => showLightbox(u); } }
+  $('#pd-close', sh).onclick = () => closeSheet();
+  $('#pd-open', sh).onclick = () => { closeSheet(); openNote(n.id); };
+  $('#pd-save', sh).onclick = async () => {
+    stopSheetDictation();
+    const comment = $('#pd-comment', sh).value;
+    const cur = state.notes.find((x) => x.id === n.id) || n;
+    const upd = { ...withPinComment(cur, comment), _dirty: true };
+    await db.putNote(upd);
+    if (state.draft?.id === n.id) { state.draft.body = comment; const b = $('#f-body'); if (b) b.value = comment; }
+    await reloadNotes();
+    closeSheet();
+    renderList();
+    toast('💬 コメントを保存しました');
+  };
 }
 
 
@@ -1167,6 +1571,7 @@ async function setShowPrivate(on) {
   if (!state.showPrivate) {
     if (state.tier === 'private') state.tier = 'all';
     if (state.draft?.tier === 'private') { await flushSave(); state.draft = null; state.selectedId = null; $('.main').classList.remove('show-detail'); }
+    if ($('#sheet')?.dataset.pin === 'detail' && $('#sheet .badge.private')) closeSheet();
   }
   syncPrivateToggles();
   renderAll();
@@ -1278,6 +1683,114 @@ function showLock() {
 
 // ---------------- 設定 ----------------
 
+
+function mapEngineLabel() {
+  const pref = getMapEnginePref();
+  const key = getMapsKey();
+  if (pref === 'google' && key) return '設定：Googleマップ';
+  if (pref === 'google') return '設定：Googleマップ（APIキーがないので OpenStreetMap）';
+  return '設定：OpenStreetMap' + (key ? '（APIキーは保存ずみ）' : '');
+}
+
+function bindTierSegNamed(root, name) {
+  const seg = $('[data-tierseg="' + name + '"]', root);
+  if (!seg) return () => 'private';
+  let cur = $('.active', seg)?.dataset.t || 'private';
+  $$('button', seg).forEach((b) => b.onclick = () => {
+    cur = b.dataset.t;
+    $$('button', seg).forEach((x) => { x.className = x.dataset.t === cur ? 'active ' + cur : ''; });
+  });
+  return () => cur;
+}
+
+// ---------------- Evernote（.enex）の取りこみ ----------------
+
+let enexSummary = '';
+
+async function importEnexFiles(files, tier = 'private') {
+  const prog = $('#st-enex-progress');
+  const fill = $('#st-enex-fill');
+  const msg = $('#st-enex-msg');
+  const result = $('#st-enex-result');
+  if (tier === 'private' && !vault.unlocked) { toast('プライベートに取りこむにはロックを解除してください'); return; }
+  prog?.classList.remove('hidden');
+  if (result) result.textContent = '';
+  const setProg = (done, total, text) => { if (fill) fill.style.width = (total ? Math.round(done / total * 100) : 0) + '%'; if (msg) msg.textContent = text; };
+  let imported = 0, images = 0, skippedFiles = 0, places = 0, bookmarks = 0;
+  const errors = [];
+  const parsed = [];
+  for (const f of files) {
+    try {
+      const r = await parseEnex(await f.text());
+      if (r.error) { errors.push(f.name + '：' + r.error); continue; }
+      parsed.push(...r.notes);
+    } catch (e) { errors.push(f.name + '：読みこめませんでした'); }
+  }
+  const total = parsed.length;
+  setProg(0, total, '取りこみ中… 0 / ' + total);
+  for (let i = 0; i < parsed.length; i++) {
+    const n = parsed[i];
+    try {
+      const type = enexNoteType(n);
+      const input = {
+        type,
+        title: n.title,
+        body: stripMediaMarks(n.body),
+        tags: n.tags,
+        tier,
+        url: n.url || '',
+        createdAt: n.createdAt || Date.now(),
+        updatedAt: n.updatedAt || n.createdAt || Date.now(),
+      };
+      if (type === 'place') {
+        input.place = { name: n.title, address: '', lat: n.lat, lng: n.lng };
+        input.genre = 'other';
+        places++;
+      }
+      if (type === 'bookmark') bookmarks++;
+      const note = createNote(input, state.settings);
+      note.createdAt = input.createdAt;
+      note.updatedAt = input.updatedAt;
+      for (const img of n.images) {
+        try {
+          const file = new File([img.bytes], img.name || 'evernote.jpg', { type: img.mime });
+          const c = await compressImage(file);
+          const id = newId('a');
+          await db.putAttachment({ id, noteId: note.id, blob: c.blob, mime: c.mime, name: c.name });
+          note.attachments.push({ id, name: c.name, mime: c.mime, size: c.blob.size, width: c.width, height: c.height });
+          images++;
+        } catch (e) { skippedFiles++; }
+      }
+      skippedFiles += n.skipped.length;
+      note._dirty = true;
+      await db.putNote(note);
+      imported++;
+    } catch (e) { errors.push((n.title || '無題') + '：' + e.message); }
+    setProg(i + 1, total, '取りこみ中… ' + (i + 1) + ' / ' + total);
+    if (i % 5 === 4) await new Promise((r) => setTimeout(r, 0));
+  }
+  await reloadNotes();
+  sync?.schedule();
+  const parts = [imported + '件のノートを取り込みました（' + tierInfo(tier).emoji + ' ' + tierInfo(tier).label + '）'];
+  if (images) parts.push('画像 ' + images + '枚');
+  if (places) parts.push('位置情報つき ' + places + '件（マップに表示）');
+  if (bookmarks) parts.push('ブックマーク ' + bookmarks + '件');
+  if (skippedFiles) parts.push('画像以外の添付 ' + skippedFiles + '件は取りこんでいません');
+  if (errors.length) parts.push('読めなかったもの：' + errors.join('、'));
+  let summary = parts.join(' ・ ');
+  if (imported && tier === 'private' && !(state.showPrivate && vault.unlocked)) {
+    summary += '。🔒 プライベートのノートは、右の「プライベート表示」を ON にすると表示されます';
+  }
+  enexSummary = summary;
+  renderAll();
+  const res2 = $('#st-enex-result');
+  if (res2) { res2.textContent = summary; res2.scrollIntoView({ block: 'nearest' }); }
+  const prog2 = $('#st-enex-progress');
+  prog2?.classList.remove('hidden');
+  setProg(total, total, imported ? '完了' : '取りこめるノートがありませんでした');
+  toast(imported ? '🐘 ' + imported + '件のノートを取り込みました' : '取りこめるノートがありませんでした');
+}
+
 function renderSettings() {
   const el = $('#settingspane');
   if (!el) return;
@@ -1329,6 +1842,27 @@ function renderSettings() {
     + '<p class="small">手順は <a href="docs/SETUP.md" target="_blank" rel="noopener">docs/SETUP.md</a> を見てください。貼りつけた設定はこの端末の中にだけ保存されます。</p>'
     + '</div>'
 
+    + '<div class="panel"><h2>🔗 リンクの開き方</h2>'
+    + '<label class="row"><input type="checkbox" id="st-firefox"' + (state.settings.openLinksInFirefox ? ' checked' : '') + '> AndroidでリンクをFirefoxで開く</label>'
+    + '<p class="small muted">Android では、ブックマークや本文の中のウェブのリンクを Firefox で開きます（Android の intent を使います）。Firefox が入っていないときは、いつも使っているブラウザで自動的に開きます。PC や iPhone では関係ありません。「Googleマップでナビ」は Google マップアプリで開けるよう、そのままにしています。</p>'
+    + '<p class="small muted">いまの端末：' + (/Android/i.test(navigator.userAgent) ? 'Android' : 'Android 以外') + '</p></div>'
+
+    + '<div class="panel"><h2>🗺️ 地図</h2>'
+    + '<div class="field"><label>使う地図</label><div class="seg" id="st-engine">'
+    + '<button type="button" data-e="google" class="' + (getMapEnginePref() === 'google' ? 'active' : '') + '">Googleマップ</button>'
+    + '<button type="button" data-e="osm" class="' + (getMapEnginePref() === 'osm' ? 'active' : '') + '">OpenStreetMap（無料・キー不要）</button></div>'
+    + '<span class="tier-note">Googleマップは API キーを入れたときだけ使えます。キーがないときや読みこめないときは、OpenStreetMap（暗い地図）で表示します。</span></div>'
+    + '<div class="field"><label for="st-gmapskey">Google Maps APIキー（任意）</label><input class="input" id="st-gmapskey" type="password" autocomplete="off" placeholder="AIza..." value="' + esc(getMapsKey()) + '"></div>'
+    + '<div class="row"><button class="btn small primary" type="button" id="st-gmaps-save">地図の設定を保存</button><button class="btn small" type="button" id="st-gmaps-clear">APIキーを消す</button><span class="small muted" id="st-gmaps-state">' + esc(mapEngineLabel()) + '</span></div>'
+    + '<p class="small muted">APIキーはこの端末の中（localStorage）にだけ保存されます。キーの取り方は <a href="docs/SETUP.md" target="_blank" rel="noopener">docs/SETUP.md</a> を見てください。</p></div>'
+
+    + '<div class="panel"><h2>🐘 Evernote（.enex）取り込み</h2>'
+    + '<p class="small muted">Evernote でノートブックを「エクスポート」して作った .enex ファイルを取りこめます。複数まとめてえらべます。タイトル・本文・タグ・作成日・画像・元の URL・位置情報（地図のピン）を引き継ぎます。</p>'
+    + '<div class="field"><label>取りこんだノートの保存先</label>' + tierSegHtml('private', 'enex') + '</div>'
+    + '<div class="row"><label class="btn small primary">📂 .enex ファイルをえらぶ<input type="file" accept=".enex,application/xml,text/xml" multiple hidden id="st-enex"></label></div>'
+    + '<div class="enex-progress hidden" id="st-enex-progress"><div class="bar"><div class="fill" id="st-enex-fill"></div></div><div class="small" id="st-enex-msg"></div></div>'
+    + '<div class="small" id="st-enex-result">' + esc(enexSummary) + '</div></div>'
+
     + '<div class="panel"><h2>🏷️ マップのジャンル</h2><div class="row">'
     + genres().map((g) => '<span class="chip" style="border-color:' + g.color + '">' + g.emoji + ' ' + esc(g.label) + (g.custom ? ' <a href="#" data-delgenre="' + g.id + '" aria-label="削除">✕</a>' : '') + '</span>').join('')
     + '</div><div class="row"><button class="btn small" type="button" id="st-addgenre">＋ ジャンルを追加</button></div></div>'
@@ -1375,6 +1909,41 @@ function renderSettings() {
     } catch (e) { toast(e.message); }
   });
   $('#st-clearcfg', el)?.addEventListener('click', () => { if (!confirm('この端末に貼りつけたクラウド設定を消しますか？（ノートは消えません）')) return; setFirebaseConfig(null); setDriveClientId(null); location.reload(); });
+  $('#st-firefox', el)?.addEventListener('change', async (e) => {
+    state.settings.openLinksInFirefox = e.target.checked;
+    await saveSettings();
+    renderDetail(); renderList();
+    toast(e.target.checked ? 'Android ではリンクを Firefox で開きます' : 'リンクはいつも使っているブラウザで開きます');
+  });
+  $$('#st-engine button', el).forEach((b) => b.onclick = async () => {
+    const e = b.dataset.e;
+    if (e === 'google' && !getMapsKey() && !$('#st-gmapskey', el).value.trim()) { toast('Googleマップを使うには、先に APIキーを入れてください'); return; }
+    setMapEnginePref(e);
+    renderSettings();
+    await reloadMapEngine();
+  });
+  $('#st-gmaps-save', el)?.addEventListener('click', async () => {
+    const k = $('#st-gmapskey', el).value.trim();
+    if (k && !isLikelyMapsKey(k)) { toast('APIキーの形を確認してください（AIza で始まります）'); return; }
+    setMapsKey(k);
+    if (k && getMapEnginePref() === 'osm' && !localStorage.getItem('note-app-map-engine')) setMapEnginePref('google');
+    if (!k && getMapEnginePref() === 'google') setMapEnginePref('osm');
+    renderSettings();
+    await reloadMapEngine();
+    toast(k ? '地図の設定を保存しました' : 'APIキーを消しました');
+  });
+  $('#st-gmaps-clear', el)?.addEventListener('click', async () => {
+    setMapsKey(''); setMapEnginePref('osm');
+    renderSettings();
+    await reloadMapEngine();
+    toast('APIキーを消して、OpenStreetMap にしました');
+  });
+  const enexTier = bindTierSegNamed(el, 'enex');
+  $('#st-enex', el)?.addEventListener('change', async (e) => {
+    const files = [...(e.target.files || [])];
+    e.target.value = '';
+    if (files.length) await importEnexFiles(files, enexTier());
+  });
   $('#st-addgenre', el)?.addEventListener('click', addGenrePrompt);
   $$('[data-delgenre]', el).forEach((a) => a.onclick = async (e) => {
     e.preventDefault();

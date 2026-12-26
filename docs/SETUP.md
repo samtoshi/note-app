@@ -73,3 +73,30 @@ service firebase.storage {
 1. Android の Chrome（または Firefox）で https://samtoshi.github.io/note-app/ を開き、一度表示する（サービスワーカーが登録されます）
 2. メニュー →「アプリをインストール」または「ホーム画面に追加」
 3. ブラウザやスクリーンショットの共有ボタン →「ノート」を選ぶと、URL や画像を受け取れます
+
+## 5. Google マップを使う（任意）
+
+地図は、何も設定しなければ OpenStreetMap（暗い地図・無料・キー不要）で表示します。Google マップにしたいときだけ、API キーを入れてください。
+
+1. [Google Cloud コンソール](https://console.cloud.google.com/) でプロジェクトを作る（請求先アカウントの設定が必要です）
+2. 「API とサービス」→「ライブラリ」で **Maps JavaScript API** と **Places API** を有効にする
+3. 「API とサービス」→「認証情報」→「認証情報を作成」→「API キー」
+4. 作ったキーの「アプリケーションの制限」を **HTTP リファラー** にして、次を追加する
+   - `https://samtoshi.github.io/note-app/*`
+   - （手元で試すなら）`http://localhost:8000/*`
+5. 「API の制限」で **Maps JavaScript API** と **Places API** だけを許可する
+6. アプリの **設定 →「🗺️ 地図」** に API キーを貼りつけて「地図の設定を保存」し、「Googleマップ」を選ぶ
+
+API キーはこの端末の中（localStorage）にだけ保存され、リポジトリには入りません。キーが間違っているときや読みこめないときは、自動で OpenStreetMap の地図に切りかわります。
+
+## 6. Android でリンクを Firefox で開く
+
+**設定 →「🔗 リンクの開き方」** の「AndroidでリンクをFirefoxで開く」は、最初から ON です。Android では、ブックマークや本文の中のウェブのリンクを Firefox で開きます。Firefox が入っていないときは、いつも使っているブラウザで開きます。PC や iPhone では変わりません。「Googleマップでナビ」「Googleマップで開く」は、Google マップアプリで開けるようにそのままにしています。
+
+## 7. Evernote のノートを取りこむ
+
+1. Evernote でノートブックを選び、「エクスポート」→ 形式「ENEX」で保存する
+2. アプリの **設定 →「🐘 Evernote（.enex）取り込み」** で保存先（左：通常（Googleドライブ）／右：🔒 プライベート）をえらぶ
+3. 「📂 .enex ファイルをえらぶ」でファイルをえらぶ（複数まとめても可）
+
+タイトル・本文（改行・箇条書き・チェックボックス）・タグ・作成日・更新日・画像・元の URL・位置情報を引き継ぎます。位置情報のあるノートは地図にもピンで表示されます。画像以外の添付（PDF など）は取りこみません。

@@ -189,3 +189,41 @@ export function placeNoteInput(result, { genre, memo = '', tier } = {}) {
     place: { name: result.name || '', address: result.address || '', lat: roundCoord(result.lat), lng: roundCoord(result.lng), osmId: result.osmId || null, category: result.category || '' },
   };
 }
+
+// ---------------- ピン止めとコメント ----------------
+
+/**
+ * ピン止めシートの入力から場所ノートの入力をつくる。
+ * 保存先を指定しなければプライベート。
+ */
+export function pinDraftInput({ name = '', address = '', lat, lng, genre = 'other', comment = '', tier = 'private', osmId = null, category = '' } = {}) {
+  const nm = String(name || '').trim();
+  return {
+    type: 'place',
+    title: nm,
+    body: String(comment ?? ''),
+    genre: genre || 'other',
+    tier: tier === 'drive' ? 'drive' : 'private',
+    place: { name: nm, address: String(address || '').trim(), lat: roundCoord(lat), lng: roundCoord(lng), osmId, category },
+  };
+}
+
+/** 保存ずみのピンのコメント（本文）を書きかえた新しいノート */
+export function withPinComment(note, comment, now = Date.now()) {
+  return { ...note, body: String(comment ?? ''), updatedAt: now };
+}
+
+/** ピンの詳細カードに出すコメント */
+export function pinComment(note) {
+  return String(note?.body || '');
+}
+
+/** 逆ジオコーディングの住所から、場所名の候補（最初の部分）を取り出す */
+export function suggestPlaceName(address) {
+  const s = String(address || '').trim();
+  if (!s) return '';
+  const first = s.split(/[,、]/)[0].trim();
+  // 「東京都世田谷区…」のような住所そのものは名前にしない
+  if (/[都道府県].*[市区町村]|\d/.test(first)) return '';
+  return first;
+}

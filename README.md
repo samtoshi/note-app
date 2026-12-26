@@ -48,6 +48,9 @@ npm test                 # 暗号化・ノートの作成/検索/しぼりこみ
 | `js/gdrive.js` | Google ドライブ（Google Identity Services + Drive API v3） |
 | `js/sync.js` | 端末とクラウドの同期 |
 | `js/voice.js` | 音声入力（Web Speech API・日本語） |
+| `js/links.js` | 外部リンク（Android では Firefox で開く intent） |
+| `js/gmaps.js` | Google マップ（任意の API キー）と地図エンジンの選択 |
+| `js/enex.js` | Evernote（.enex）の読みこみ |
 | `sw.js` | オフライン用キャッシュと共有ボタンの受け取り |
 
 アプリ本体のファイルを変えたときは `sw.js` の `VERSION` を上げてください。
