@@ -178,3 +178,33 @@ test('v11：共有の受け取りは POST と GET の両方、アプリは Googl
   assert.match(app, /if \(r\.mapsUrl\) input\.url = r\.mapsUrl/);
   assert.match(app, /shareFromQuery/);
 });
+
+test('v11：検索候補が共有された名前・住所と合わなければ、別の場所にピンを置かない', async () => {
+  const parsed = parseGoogleMapsShare({ text: 'スターバックス 尾山台店\n〒158-0086 東京都世田谷区尾山台3-1-1\nhttps://maps.app.goo.gl/xyz' });
+  const r = await resolveMapsSharePlace(parsed, async () => [
+    { name: 'スターバックス コーヒー 奥沢2丁目店', address: '〒158-0083 東京都世田谷区奥沢２丁目３８−９', lat: 35.6073471, lng: 139.6710992 },
+    { name: 'ドトールコーヒーショップ 尾山台店', address: '〒158-0086 東京都世田谷区尾山台３丁目３４−８', lat: 35.6069199, lng: 139.6533136 },
+  ]);
+  assert.equal(r.lat, null);
+  assert.equal(r.lng, null);
+  assert.equal(r.resolvedBy, 'ambiguous');
+  assert.equal(r.name, 'スターバックス 尾山台店');
+  assert.equal(r.address, '〒158-0086 東京都世田谷区尾山台3-1-1');
+  assert.equal(r.mapsUrl, 'https://maps.app.goo.gl/xyz');
+  assert.equal(r.candidates.length, 2);
+});
+
+test('v11：住所がなくても、名前（ブランド）が合う候補を選ぶ', async () => {
+  const parsed = parseGoogleMapsShare({ text: 'ドトール 尾山台店\nhttps://maps.app.goo.gl/posttest' });
+  const r = await resolveMapsSharePlace(parsed, async () => [
+    { name: 'ドトールコーヒーショップ 尾山台店', address: '東京都世田谷区尾山台３丁目３４−８', lat: 35.60692, lng: 139.653314 },
+  ]);
+  assert.equal(r.lat, 35.60692);
+  assert.equal(r.resolvedBy, 'search');
+  const p2 = parseGoogleMapsShare({ text: 'ローソン 尾山台店\nhttps://maps.app.goo.gl/gettest' });
+  const r2 = await resolveMapsSharePlace(p2, async () => [
+    { name: 'セブン-イレブン 世田谷尾山台店', address: '東京都世田谷区尾山台', lat: 35.60, lng: 139.65 },
+    { name: 'ローソン 世田谷尾山台店', address: '東京都世田谷区等々力', lat: 35.6056, lng: 139.6525 },
+  ]);
+  assert.equal(r2.lat, 35.6056);
+});

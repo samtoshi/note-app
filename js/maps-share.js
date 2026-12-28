@@ -215,7 +215,12 @@ export async function resolveMapsSharePlace(parsed, search) {
   const good = items.filter((p) => p && validCoord(Number(p.lat), Number(p.lng)) && p.lat != null && p.lng != null);
   out.candidates = good;
   if (!good.length) return out;
-  const top = good[0];
+  const top = pickShareCandidate(parsed, good);
+  if (!top) {
+    // 候補はあるが、共有された名前・住所と合うものがない：勝手に別の場所へピンを置かず、ユーザーに選んでもらう
+    out.resolvedBy = 'ambiguous';
+    return out;
+  }
   out.lat = Number(top.lat);
   out.lng = Number(top.lng);
   out.resolvedBy = 'search';
@@ -223,4 +228,52 @@ export async function resolveMapsSharePlace(parsed, search) {
   if (!out.name && top.name) out.name = String(top.name);
   if (top.genre) out.genre = top.genre;
   return out;
+}
+
+const norm = (s) => String(s || '').normalize('NFKC').toLowerCase().replace(/[\s\u3000・,、。\-−ー]/g, '');
+
+/** 住所から町名（例：「尾山台」「奥沢」）を取り出す */
+export function localityTokens(address) {
+  const s = String(address || '').normalize('NFKC');
+  const out = new Set();
+  const re = /(?:都|道|府|県|市|区|町|村|郡)([^\d\s〒,、]{2,8}?)(?=\d|丁目|$|[\s,、])/g;
+  let m;
+  while ((m = re.exec(s))) {
+    out.add(m[1]);
+    re.lastIndex = m.index + m[0].length - m[1].length;
+  }
+  return [...out];
+}
+
+/**
+ * 検索候補から、共有された場所らしいものを選ぶ。合わなければ null。
+ * - 共有された住所に町名があれば、その町名を住所に含む候補だけを見る（なければ null）
+ * - 共有された名前があれば、名前が一致・含む候補、なければブランド名（最初の語）が一致する候補
+ * - 手がかりがなく候補が 1 件だけならそれ
+ */
+export function pickShareCandidate(parsed, candidates) {
+  const list = candidates || [];
+  if (!list.length) return null;
+  const name = norm(parsed?.name);
+  const localities = localityTokens(parsed?.address).map(norm).filter(Boolean);
+  let pool = list;
+  if (localities.length) {
+    const inArea = list.filter((c) => { const a = norm(c.address) + norm(c.name); return localities.some((t) => a.includes(t)); });
+    if (!inArea.length) return null;
+    pool = inArea;
+  }
+  if (name) {
+    const exact = pool.find((c) => norm(c.name) === name);
+    if (exact) return exact;
+    const partial = pool.find((c) => { const n = norm(c.name); return n && (n.includes(name) || name.includes(n)); });
+    if (partial) return partial;
+    const brand = norm(String(parsed?.name || '').split(/[\s\u3000]+/)[0]);
+    if (brand.length >= 2) {
+      const b = pool.find((c) => norm(c.name).includes(brand));
+      if (b) return b;
+    }
+    return null;
+  }
+  if (localities.length || list.length === 1) return pool[0];
+  return null;
 }

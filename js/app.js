@@ -1093,8 +1093,9 @@ async function handleMapsShare(parsed) {
   hideResults();
   const hasCoord = place.lat != null && place.lng != null && isValidCoord(place.lat, place.lng);
   let shareHint = '';
-  if (!hasCoord) shareHint = '位置がまだ決まっていません。「🔍 名前で検索」か「🗺️ 地図をタップ」でピンの位置を決めてください。';
-  else if (place.candidates.length > 1) shareHint = '検索で候補が複数見つかり、いちばん上の候補にピンを置きました。ちがう場所なら検索か地図のタップで直せます。';
+  if (!hasCoord && place.resolvedBy == 'ambiguous') shareHint = '検索では共有された場所を特定できませんでした。「🔍 名前で検索」か「🗺️ 地図をタップ」でピンの位置を決めてください。';
+  else if (!hasCoord) shareHint = '位置がまだ決まっていません。「🔍 名前で検索」か「🗺️ 地図をタップ」でピンの位置を決めてください。';
+  else if (place.candidates.length > 1) shareHint = '検索で候補が複数見つかり、共有された名前・住所に合う候補にピンを置きました。ちがう場所なら検索か地図のタップで直せます。';
   const r = {
     name: place.name || '',
     address: place.address || '',
@@ -1581,6 +1582,14 @@ async function reversePlace(lat, lng) {
     return { name: j.name || '', address: String(j.display_name || '').replace(/,\s*日本$/, '') };
   } catch { return { name: '', address: '' }; }
 }
+async function reversePlaceOsm(lat, lng) {
+  try {
+    const res = await fetch(nominatimReverseUrl(lat, lng));
+    if (!res.ok) return { name: '', address: '' };
+    const j = await res.json();
+    return { name: j.name || '', address: String(j.display_name || '').replace(/,\s*日本$/, '') };
+  } catch { return { name: '', address: '' }; }
+}
 async function reverseAddress(lat, lng) { return (await reversePlace(lat, lng)).address; }
 
 /** 仮ピンを置いて「ピン止め＆コメント」シートを開く */
@@ -1589,7 +1598,8 @@ async function dropPinAndComment(r) {
   setTempMarker(r.lat, r.lng);
   showPinSheet(r);
   if (!r.address || !r.name) {
-    const info = await reversePlace(r.lat, r.lng);
+    // Google マップ共有のときは Geocoding API（未有効だとコンソールにエラーが出る）を使わず Nominatim で調べる
+    const info = r.fromMapsShare ? await reversePlaceOsm(r.lat, r.lng) : await reversePlace(r.lat, r.lng);
     const sh = $('#sheet');
     if (!sh || sh.dataset.pin !== 'new') return;
     const addr = $('#pl-address', sh);
