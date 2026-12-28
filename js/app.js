@@ -19,6 +19,7 @@ import {
   resolveMapEngine, fallbackEngine, loadGoogleMaps,
   DARK_GOOGLE_STYLE, normalizeGooglePlaces, googleTextSearch, googleNearbySearch, googleReverseGeocode,
 } from './gmaps.js';
+import { parseGoogleMapsShare, resolveMapsSharePlace } from './maps-share.js';
 import { parseSharePayload, bookmarkInput, isValidUrl, imagesFromClipboard, hostOf } from './share.js';
 import { cloudConfigured, loadFirebase, watchAuth, signInGoogle, signOutCloud, CloudStore } from './cloud.js';
 import { GoogleDrive, driveConfigured, getDriveFolderNames, setDriveFolderNames, driveFolderPath } from './gdrive.js';
@@ -1014,8 +1015,13 @@ async function handleShared() {
   const u = new URL(location.href);
   const hadParam = u.searchParams.has('shared');
   if (hadParam) { u.searchParams.delete('shared'); history.replaceState(history.state, '', u.pathname + (u.search || '') + u.hash); }
+  const fromQuery = shareFromQuery();
+  if (!shares.length && fromQuery) shares = [fromQuery];
   if (!shares.length) { if (hadParam) toast('共有されたデータが見つかりませんでした'); return; }
   const s = shares[shares.length - 1];
+  // Google マップの「共有」なら、マップのピン止め＆コメントのシートを開く
+  const mapsShare = (s.files || []).length ? null : parseGoogleMapsShare(s);
+  if (mapsShare) { await handleMapsShare(mapsShare); return; }
   const p = parseSharePayload(s);
   const images = [];
   for (const f of p.files || []) {
@@ -1031,6 +1037,83 @@ async function handleShared() {
     renderList();
   }
   toast('共有された内容を受け取りました。保存先を確認して保存してください');
+}
+
+/** サービスワーカーを通らずに /share-target?title=…&text=…&url=… や ?share=1&… で開かれたとき（GET の共有） */
+function shareFromQuery() {
+  const u = new URL(location.href);
+  const onTarget = /\/share-target\/?$/.test(u.pathname);
+  const flagged = onTarget || u.searchParams.get('share') === '1';
+  const title = u.searchParams.get('title') || '';
+  const text = u.searchParams.get('text') || '';
+  const url = u.searchParams.get('url') || '';
+  if (!flagged || !(title || text || url)) return null;
+  for (const k of ['title', 'text', 'url', 'share']) u.searchParams.delete(k);
+  const path = onTarget ? u.pathname.replace(/share-target\/?$/, '') : u.pathname;
+  history.replaceState(history.state, '', path + (u.search || '') + u.hash);
+  return { title, text, url, files: [] };
+}
+
+/** 共有された場所を探す（Google Places → だめなら OpenStreetMap / Nominatim） */
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('時間切れ')), ms); }),
+  ]);
+}
+
+async function searchPlacesForShare(q) {
+  try { await withTimeout(initMap(), 12000); } catch (e) { console.warn(e); }
+  const c = state.here || (state.map ? mapCenter() : null);
+  if (isGoogleMap() && state.map) {
+    try {
+      const res = await withTimeout(googleTextSearch(state.gmaps, state.map, q, c), 10000);
+      const items = normalizeGooglePlaces(res, c, guessGenreSafe, haversine);
+      if (items.length) return items;
+    } catch (e) { console.warn('Places 検索に失敗。OpenStreetMap で探します', e); }
+  }
+  const res = await fetch(nominatimSearchUrl(q, c ? { lat: c.lat, lng: c.lng } : {}), { signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error('検索サービスが応答しません（' + res.status + '）');
+  return normalizeNominatim(await res.json(), c);
+}
+
+/** Google マップから共有された場所：マップを開いて、ピン止め＆コメントのシートに名前・住所・座標・リンクを入れる */
+async function handleMapsShare(parsed) {
+  closeSheet();
+  state.pendingMapsShare = null;
+  setView('map');
+  try { await initMap(); } catch (e) { console.warn(e); }
+  const needsLookup = !(parsed.lat != null && parsed.lng != null && isValidCoord(parsed.lat, parsed.lng)) && !!parsed.searchQuery;
+  if (needsLookup) {
+    showResults('<div class="rhead"><span>Googleマップの場所を取得中...</span></div>');
+    toast('Googleマップの場所を取得中...');
+  }
+  const place = await resolveMapsSharePlace(parsed, needsLookup ? searchPlacesForShare : null);
+  hideResults();
+  const hasCoord = place.lat != null && place.lng != null && isValidCoord(place.lat, place.lng);
+  let shareHint = '';
+  if (!hasCoord) shareHint = '位置がまだ決まっていません。「🔍 名前で検索」か「🗺️ 地図をタップ」でピンの位置を決めてください。';
+  else if (place.candidates.length > 1) shareHint = '検索で候補が複数見つかり、いちばん上の候補にピンを置きました。ちがう場所なら検索か地図のタップで直せます。';
+  const r = {
+    name: place.name || '',
+    address: place.address || '',
+    lat: hasCoord ? place.lat : null,
+    lng: hasCoord ? place.lng : null,
+    genre: place.genre || 'other',
+    mapsUrl: place.mapsUrl,
+    searchQuery: parsed.searchQuery || '',
+    shareHint,
+    fromMapsShare: true,
+  };
+  if (hasCoord) {
+    mapSetView(place.lat, place.lng, 17);
+    await dropPinAndComment(r);
+  } else {
+    clearTempMarker();
+    showPinSheet(r);
+  }
+  toast('Googleマップから共有された場所です。ジャンルとコメントを入れて保存してください');
 }
 
 // ---------------- マップ ----------------
@@ -1432,10 +1515,24 @@ function showSearchResults(items, title) {
 
 function openSearchResult(r) {
   mapSetView(r.lat, r.lng, 17);
+  const pending = state.pendingMapsShare;
+  if (pending) {
+    // Google マップから共有された場所の位置を検索で決めた：共有された名前とリンクは残す
+    state.pendingMapsShare = null;
+    dropPinAndComment({ ...r, name: pending.name || r.name, address: r.address || pending.address, mapsUrl: pending.mapsUrl, fromMapsShare: true, shareHint: '' });
+    return;
+  }
   dropPinAndComment({ ...r });
 }
 
 async function onMapClick(latlng, placeId = null) {
+  if (state.pendingMapsShare) {
+    const pending = state.pendingMapsShare;
+    state.pendingMapsShare = null;
+    setHint('');
+    await dropPinAndComment({ ...pending, lat: latlng.lat, lng: latlng.lng, shareHint: '' });
+    return;
+  }
   if (state.pinForNoteId) {
     const id = state.pinForNoteId;
     state.pinForNoteId = null;
@@ -1466,6 +1563,7 @@ function setHint(text) {
   const h = $('#hint-tap');
   if (!h) return;
   if (state.pinForNoteId) { h.textContent = '地図をタップして、このノートの位置を指定してください'; h.classList.remove('hidden'); return; }
+  if (state.pendingMapsShare) { h.textContent = '地図をタップして、共有された場所のピンの位置を決めてください'; h.classList.remove('hidden'); return; }
   h.textContent = text || '地図をタップするとピンを置けます';
   h.classList.remove('hidden');
 }
@@ -1564,7 +1662,13 @@ function stopSheetDictation() { if (sheetDictation) { try { sheetDictation.stop(
 
 /** 新しいピン：ピン止め＆コメント */
 function showPinSheet(r) {
-  const sh = sheet('<h2>📌 ピン止め＆コメント</h2>'
+  const hasCoord = r.lat != null && r.lng != null && isValidCoord(r.lat, r.lng);
+  const shareHtml = r.fromMapsShare
+    ? '<div class="small muted" id="pl-share-src">🗺️ Googleマップから共有' + (r.mapsUrl ? ' ・ <a ' + mapsLinkAttrs(r.mapsUrl) + '>リンクを開く</a>' : '') + '</div>'
+      + (r.shareHint ? '<div class="small" id="pl-share-hint" style="margin:4px 0">' + esc(r.shareHint) + '</div>' : '')
+      + (!hasCoord || r.shareHint ? '<div class="row" style="margin:4px 0"><button class="btn small" type="button" id="pl-share-search">🔍 名前で検索</button><button class="btn small" type="button" id="pl-share-tap">🗺️ 地図をタップして位置を決める</button></div>' : '')
+    : '';
+  const sh = sheet('<h2>📌 ピン止め＆コメント</h2>' + shareHtml
     + '<div class="field"><label for="pl-name">場所名</label><input id="pl-name" value="' + esc(r.name || '') + '" placeholder="この場所の名前"></div>'
     + '<div class="field"><label>ジャンル</label>' + genreChipsHtml(r.genre || 'other') + '</div>'
     + '<div class="field"><div class="label-row"><label for="pl-memo">コメント</label><button type="button" class="btn small mic-btn" id="pl-mic">🎙️ 音声</button></div>'
@@ -1574,9 +1678,10 @@ function showPinSheet(r) {
     + '<div class="field"><label for="pl-address">住所</label><input id="pl-address" value="' + esc(r.address || '') + '"></div>'
     + '<div class="field"><label>写真</label><div class="row"><label class="btn small">📷 撮影<input type="file" accept="image/*" capture="environment" hidden id="pl-cam"></label><label class="btn small">🖼️ 画像をえらぶ<input type="file" accept="image/*" multiple hidden id="pl-file"></label></div><div class="attachments" id="pl-preview"></div></div>'
     + '<div class="field"><label for="pl-tags">タグ</label><input id="pl-tags"></div>' + '<div class="field"><label for="pl-category">カテゴリー</label>' + categorySelectHtml('', 'pl-category') + '</div>'
-    + '<div class="small muted">座標 ' + roundCoord(r.lat) + ', ' + roundCoord(r.lng) + '</div></details>'
+    + '<div class="small muted">' + (hasCoord ? '座標 ' + roundCoord(r.lat) + ', ' + roundCoord(r.lng) : '座標はまだありません') + '</div>'
+    + (r.mapsUrl ? '<div class="small" style="margin-top:4px"><a ' + mapsLinkAttrs(r.mapsUrl) + '>🔗 共有された Googleマップのリンクを開く</a></div>' : '') + '</details>'
     + '<div class="field"><label>保存先</label>' + tierSegHtml('private') + '</div>'
-    + '<div class="actions"><a class="btn" ' + mapsLinkAttrs(googleMapsNavUrl(r.lat, r.lng)) + '>🧭 Googleマップで開く</a><button class="btn" type="button" id="pl-cancel">キャンセル</button><button class="btn primary" type="button" id="pl-save">📌 保存</button></div>');
+    + '<div class="actions">' + (hasCoord ? '<a class="btn" ' + mapsLinkAttrs(r.mapsUrl || googleMapsNavUrl(r.lat, r.lng)) + '>🧭 Googleマップで開く</a>' : (r.mapsUrl ? '<a class="btn" ' + mapsLinkAttrs(r.mapsUrl) + '>🧭 Googleマップで開く</a>' : '')) + '<button class="btn" type="button" id="pl-cancel">キャンセル</button><button class="btn primary" type="button" id="pl-save">📌 保存</button></div>');
   sh.dataset.pin = 'new';
   sh.classList.add('pin-sheet');
   sheetCleanup = () => { stopSheetDictation(); clearTempMarker(); };
@@ -1592,17 +1697,40 @@ function showPinSheet(r) {
   };
   $('#pl-cam', sh).onchange = (e) => onFiles(e.target.files);
   $('#pl-file', sh).onchange = (e) => onFiles(e.target.files);
-  $('#pl-cancel', sh).onclick = () => closeSheet();
+  $('#pl-cancel', sh).onclick = () => { state.pendingMapsShare = null; closeSheet(); };
+  const shareSearch = $('#pl-share-search', sh);
+  if (shareSearch) shareSearch.onclick = async () => {
+    const q = String(r.searchQuery || $('#pl-name', sh).value || r.name || '').trim();
+    state.pendingMapsShare = { ...r, name: $('#pl-name', sh).value.trim() || r.name, address: $('#pl-address', sh).value.trim() || r.address };
+    sheetCleanup = null;
+    closeSheet();
+    clearTempMarker();
+    if (!q) { setHint(''); toast('地図をタップして位置を決めてください'); return; }
+    const ps = $('#place-search');
+    if (ps) ps.value = q;
+    await searchPlaces(q);
+  };
+  const shareTap = $('#pl-share-tap', sh);
+  if (shareTap) shareTap.onclick = () => {
+    state.pendingMapsShare = { ...r, name: $('#pl-name', sh).value.trim() || r.name, address: $('#pl-address', sh).value.trim() || r.address };
+    sheetCleanup = null;
+    closeSheet();
+    clearTempMarker();
+    setHint('');
+  };
   $('#pl-save', sh).onclick = async () => {
     stopSheetDictation();
     const name = $('#pl-name', sh).value.trim();
     const input = pinDraftInput({
-      ...r, name: name || r.name || '名前のない場所', address: $('#pl-address', sh).value.trim(),
+      ...r, lat: hasCoord ? r.lat : null, lng: hasCoord ? r.lng : null,
+      name: name || r.name || '名前のない場所', address: $('#pl-address', sh).value.trim(),
       genre: getGenre(), comment: $('#pl-memo', sh).value, tier: getTier(),
     });
+    if (r.mapsUrl) input.url = r.mapsUrl; // 共有された Google マップのリンクを残す
     input.tags = $('#pl-tags', sh).value;
     input.category = plCategory;
     const note = createNote(input, state.settings);
+    if (!hasCoord && note.place) { note.place.lat = null; note.place.lng = null; } // 位置が決まっていない共有は座標なしで保存
     if (note.tier === 'private' && !vault.unlocked) { toast('プライベートに保存するにはロックを解除してください'); return; }
     for (const c of imgs) {
       const id = newId('a');
@@ -1613,6 +1741,7 @@ function showPinSheet(r) {
     await db.putNote(note);
     await reloadNotes();
     sheetCleanup = null;
+    state.pendingMapsShare = null;
     closeSheet();
     clearTempMarker();
     hideResults();

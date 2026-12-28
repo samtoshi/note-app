@@ -116,10 +116,10 @@ test('v10 戻る：シートを閉じた直後（履歴を戻す前）に Androi
   assert.equal(history.i, 0);
 });
 
-test('v10：APP_VERSION は sw.js の VERSION と同じ v10', () => {
+test('v10：APP_VERSION は sw.js の VERSION と同じ v11', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
   const m = sw.match(/const VERSION = '([^']+)'/);
-  assert.equal(APP_VERSION, 'v10');
+  assert.equal(APP_VERSION, 'v11');
   assert.equal(m[1], APP_VERSION);
   assert.match(sw, /'js\/version\.js'/);
 });

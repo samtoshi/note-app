@@ -274,6 +274,6 @@ test('v9：privateVisible が自分自身を呼ばない（チェックが入ら
 
 test('v9：サービスワーカーは v9 で back-nav.js をキャッシュする', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const VERSION = 'v10'/);
+  assert.match(sw, /const VERSION = 'v11'/);
   assert.ok(sw.includes("'js/back-nav.js'"));
 });
